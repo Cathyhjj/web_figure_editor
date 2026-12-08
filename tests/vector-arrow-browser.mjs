@@ -29,7 +29,7 @@ try {
   await insert('fadedVectorArrow');
   assert.equal(await selected().locator('[data-arrow-point]').count(),4);
   assert.equal(await selected().locator('linearGradient').count(),1);
-  assert.equal(await selected().locator('stop').first().getAttribute('stop-color'),'#59667500');
+  assert.equal(await selected().locator('stop').first().getAttribute('stop-color'),'#00609C00');
   await set('[data-arrow-property="shaftWidth"]',10);
   await page.locator('[data-arrow-property="heads"]').selectOption('both');
   await page.locator('[data-arrow-property="headStyle"]').selectOption('triangle');
