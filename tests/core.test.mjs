@@ -1,12 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createProject, uid, validateProject, serializeProject, projectToSVG, exportPNG, sourceManifest } from '../core.js';
+import { createProject, uid, validateProject, validateProjectBatch, serializeProject, projectToSVG, exportPNG, sourceManifest } from '../core.js';
 
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nWQAAAAASUVORK5CYII=';
 const asset = () => ({ id: 'asset-1', name: 'sample.png', mime: 'image/png', dataUrl: `data:image/png;base64,${PIXEL}`, width: 1, height: 1, size: 68, lastModified: 123, sourceKind: 'copy' });
 const imageItem = () => ({ id: 'image-1', type: 'image', assetId: 'asset-1', x: 0, y: 0, width: 100, height: 100 });
 const textItem = () => ({ id: 'text-1', type: 'text', x: 12, y: 8, width: 120, height: 80, text: 'A & B\n<sample>', fontSize: 20 });
 const fixture = () => ({ ...createProject(), id: 'project-1', assets: [asset()], items: [imageItem(), textItem()] });
+
+test('only deck views with the same asset registry opt in to sharing canonical assets', () => {
+  const page = fixture(), pages = [page, { ...page }, fixture()];
+  const [first, second] = validateProjectBatch(pages);
+  assert.notEqual(first.assets[0], second.assets[0]);
+  const [a, b, c] = validateProjectBatch(pages, { shareAssets: true });
+  assert.equal(a.assets, b.assets);
+  assert.notEqual(a.assets, c.assets);
+  assert.notEqual(a.assets[0], page.assets[0]);
+  assert.notEqual(a.items[0], b.items[0]);
+  assert.throws(() => validateProjectBatch([page, { ...page, items: [{ ...imageItem(), type: 'video' }] }],
+    { shareAssets: true }), /incompatible asset/);
+});
 
 test('creates independent projects and round-trips canonical editable content', () => {
   const p = fixture();

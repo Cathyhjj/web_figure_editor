@@ -4,6 +4,7 @@ import argparse
 import base64
 from contextlib import ExitStack
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import stat
 import sys
 import urllib.error
 import urllib.request
+
+from automation_bridge import MAX_AUTOMATION_BODY, command_timeout_seconds
 
 
 def obj(properties, required=()):
@@ -30,8 +33,9 @@ ASSET_PATH = {"type": "string", "minLength": 1, "maxLength": 2000}
 IMAGE_MIMES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml"}
 MAX_IMPORT_BYTES = 24 * 1024 * 1024
 MAX_CHECK_BYTES = 256 * 1024 * 1024
-PLACEMENT_FIELDS = {**{key: NUMBER for key in ("x", "y", "width", "height", "rotation", "opacity")},
-                    "name": {"type": "string", "maxLength": 20000}}
+PLACEMENT_FIELDS = {**{key: NUMBER for key in ("x", "y", "width", "height", "rotation")},
+                    "opacity": {**NUMBER, "minimum": 0, "maximum": 1},
+                    "name": {"type": "string", "maxLength": 1000}}
 CROP_FIELDS = {key: {**NUMBER, "minimum": 0.00001 if key in ("width", "height") else 0, "maximum": 1}
                for key in ("x", "y", "width", "height")}
 SOFT_EDGE = {**NUMBER, "minimum": 0, "maximum": 100}
@@ -46,9 +50,13 @@ SHAPE_FIELDS = {**STROKE_FIELDS, "fill": STRING, "fillOpacity": {**NUMBER, "mini
 CANVAS = {**obj({"width": {**NUMBER, "minimum": 64, "maximum": 8000},
                  "height": {**NUMBER, "minimum": 64, "maximum": 8000}, "background": STRING}), "minProperties": 1}
 SLIDE_FIELDS = {"name": {**STRING, "pattern": r"\S"}, "canvas": CANVAS}
-OBJECT_FIELDS = {**PLACEMENT_FIELDS, **SHAPE_FIELDS, "fontSize": NUMBER, "softEdge": SOFT_EDGE,
-                 **{key: {"type": "string", "maxLength": 20000} for key in ("text", "fontFamily", "fontStyle", "color", "align")},
-                 "fontWeight": {"enum": [400, 700, "400", "700"]}}
+TEXT_PROPERTIES = {**PLACEMENT_FIELDS, "softEdge": SOFT_EDGE,
+                   "text": {"type": "string", "maxLength": 20000}, "color": STRING,
+                   "fontFamily": {"type": "string", "maxLength": 200},
+                   "fontSize": {**NUMBER, "minimum": 1, "maximum": 2000},
+                   "fontWeight": {"enum": [400, 700, "400", "700"]},
+                   "fontStyle": {"enum": ["normal", "italic", "oblique"]},
+                   "align": {"enum": ["left", "center", "right"]}}
 TARGETS = {"slideId": STRING, "itemIds": {"type": "array", "items": STRING, "minItems": 1, "maxItems": 2000}}
 SVG_VALUE = {"type": "string", "maxLength": 20000}
 SVG_ATTRIBUTES = {**obj({key: SVG_VALUE for key in (
@@ -68,11 +76,14 @@ SVG_PATCH = {"oneOf": [
 OPERATIONS = {"oneOf": [
     obj({"op": {"const": "add_slide"}, "slideId": {**STRING, "maxLength": 100, "pattern": r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
          **SLIDE_FIELDS}, ["op", "slideId"]),
-    obj({"op": {"const": "set_slide"}, "slideId": STRING, **SLIDE_FIELDS}, ["op", "slideId"]),
-    obj({"op": {"const": "set"}, **TARGETS, "properties": obj({**OBJECT_FIELDS, **IMAGE_FIELDS})}, ["op", "slideId", "itemIds", "properties"]),
+    {**obj({"op": {"const": "set_slide"}, "slideId": STRING, **SLIDE_FIELDS}, ["op", "slideId"]), "minProperties": 3},
+    obj({"op": {"const": "set"}, **TARGETS,
+         "properties": {**obj({**TEXT_PROPERTIES, **SHAPE_FIELDS, **IMAGE_FIELDS}), "minProperties": 1}},
+        ["op", "slideId", "itemIds", "properties"]),
     obj({"op": {"const": "align"}, **TARGETS, "alignment": {"enum": ["left", "center", "right", "top", "middle", "bottom"]}}, ["op", "slideId", "itemIds", "alignment"]),
     obj({"op": {"const": "distribute"}, **TARGETS, "axis": {"enum": ["x", "y"]}, "gap": {"type": "number", "minimum": 0, "maximum": 100000}}, ["op", "slideId", "itemIds", "axis"]),
-    obj({"op": {"const": "add_text"}, "slideId": STRING, "properties": obj(OBJECT_FIELDS)}, ["op", "slideId", "properties"]),
+    obj({"op": {"const": "add_text"}, "slideId": STRING, "properties": {**obj(TEXT_PROPERTIES), "minProperties": 1}},
+        ["op", "slideId", "properties"]),
     obj({"op": {"const": "add_shape"}, "slideId": STRING,
          "shapeType": {"enum": ["rect", "roundRect", "ellipse", "line", "arrow", "doubleArrow"]},
          "properties": obj({**PLACEMENT_FIELDS, **SHAPE_FIELDS, "softEdge": SOFT_EDGE})}, ["op", "slideId", "shapeType"]),
@@ -87,7 +98,12 @@ OPERATIONS = {"oneOf": [
     obj({"op": {"const": "edit_svg"}, "slideId": STRING, "itemId": STRING, "assetId": STRING,
          "patches": {"type": "array", "items": SVG_PATCH, "minItems": 1, "maxItems": 200}}, ["op", "slideId", "itemId", "assetId", "patches"]),
 ]}
+# Every branch requires a distinct op constant, so only one branch can match.
+OPERATION_BY_NAME = {branch["properties"]["op"]["const"]: branch for branch in OPERATIONS["oneOf"]}
 BATCH_OPERATIONS = {"type": "array", "items": OPERATIONS, "minItems": 1, "maxItems": 200}
+STATE_DETAIL = {"detail": {"type": "string", "enum": ["summary", "slide", "full"],
+                           "description": "summary: project, slide list/counts, selection, revision, history and save status. "
+                                          "slide: also include slide.items. full (default): also include all assets and cross-slide usedBy."}}
 
 
 def tool(name, description, schema, readonly=False):
@@ -98,13 +114,16 @@ def tool(name, description, schema, readonly=False):
 TOOLS = [
     tool("sessions", "List connected editor pages. Choose the exact session; never guess when multiple pages are open. Summary may lag; get_state reads live state.", obj({}), True),
     tool("get_state", "Read live project/slide/object IDs, geometry, text, shape fill/stroke styles, selection, revision, busy and save status. "
-         "For a pasted Layers / Copy AI reference, pass only sessionId and slideId. Match project.id and the copied selectedItemIds against slide.items before editing with the returned revision. "
+         "For a Layers / Copy AI reference, pass sessionId, slideId and any nonempty selectedItemIds as itemIds. Verify project.id and every object ID before editing. "
+         "For large projects use detail=summary for status or detail=slide for objects without the asset library. "
+         "Filter objects by itemIds (in layer order) or page with offset/limit. Either defaults to detail=slide and requires slide or full. "
          "For images, omitted crop means the full source and omitted imageFit means stretch. "
          "Assets are metadata only. Each asset's usedBy lists its placements across all slides. "
          "diagnostics.previousExit tells how the previous page in this tab ended: clean, discarded (Chrome freed a background tab), "
          "unexpected (crash or forced quit) or first; embeddedMB is the size of embedded assets. "
          "Use relativePath and fingerprint when available to identify the source. Defaults to the active slide. Pass slideId to inspect another slide.",
-         obj({**SESSION, "slideId": STRING}, SESSION), True),
+         obj({**SESSION, **STATE_DETAIL, **TARGETS, "offset": {"type": "integer", "minimum": 0},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 2000}}, SESSION), True),
     tool("import_assets", "Import 1–32 explicit PNG, JPEG or SVG paths relative to the adapter's configured --asset-root "
          "(24 MiB total). Returns asset IDs and content fingerprints. Identical content at the same path is reused; "
          "changed content creates a new library asset. Use place_asset or swap_asset to use it on a slide.",
@@ -145,14 +164,18 @@ TOOLS = [
          "edit_svg requires the current assetId and paths from inspect_svg. Patches change whitelisted attributes or a direct "
          "textIndex/text segment without changing the tree. It creates a derived asset for only that placement, preserving other copies. "
          "Locked objects reject the entire batch. Align/distribute use unrotated object boxes. An explicit gap anchors the first object. Omit gap to preserve the outer span.",
-         obj({**REVISION, "operations": BATCH_OPERATIONS}, [*REVISION, "operations"])),
+         obj({**REVISION, **STATE_DETAIL, "operations": BATCH_OPERATIONS}, [*REVISION, "operations"])),
     tool("duplicate_slide", "Copy the specified slide immediately after its source and select the copy, in one Undo step. "
          "Pass the current revision and optional name. Use newSlideId and itemIdMap[originalItemId] to edit an object on the copy. The slides share library assets.",
-         obj({**REVISION, "slideId": STRING, "name": {**STRING, "pattern": r"\S"}}, [*REVISION, "slideId"])),
+         obj({**REVISION, **STATE_DETAIL, "slideId": STRING, "name": {**STRING, "pattern": r"\S"}}, [*REVISION, "slideId"])),
     tool("preview", "Render a PNG preview of the selected slide from a fixed document snapshot. Returns an image plus renderedRevision. HTML charts use their saved snapshots, videos use posters.", obj({**SESSION, "slideId": STRING, "maxSize": PREVIEW_SIZE}, SESSION), True),
     tool("preview_batch", "Try batch_edit operations on a copy of the current revision. Return a PNG of one slide with proposed=true. "
-         "Defaults to the active slide. To apply the edits, call batch_edit with the same operations and expectedRevision.",
+         "Defaults to the resulting active slide. Inspect the image, then use apply_preview with previewId and expectedRevision=baseRevision, or batch_edit with the same operations and revision.",
          obj({**REVISION, "operations": BATCH_OPERATIONS, "slideId": STRING, "maxSize": PREVIEW_SIZE}, [*REVISION, "operations"]), True),
+    tool("apply_preview", "Apply the entire reviewed preview_batch by ID in one Undo step, including edits to other slides. "
+         "Use the same session and expectedRevision=baseRevision. The page remembers the last three proposals until a revision change or disconnect. "
+         "Returns the batch_edit result. Use detail=summary for a smaller reply.",
+         obj({**REVISION, **STATE_DETAIL, "previewId": STRING}, [*REVISION, "previewId"])),
     tool("check_export", "Check effective raster DPI, objects outside the canvas and HTML charts missing snapshots. "
          "finalWidthMm is the intended width of the whole output page. minRasterDpi defaults to 300. "
          "Inspect one slide by ID, otherwise PNG/SVG/PDF check the active slide and PPTX/HTML check all slides. "
@@ -160,13 +183,20 @@ TOOLS = [
          obj({**SESSION, "format": EXPORT_FORMAT, "slideId": STRING, "finalWidthMm": POSITIVE_NUMBER,
               "minRasterDpi": {**POSITIVE_NUMBER, "default": 300}}, [*SESSION, "format"]), True),
     tool("export", "Export through existing renderers to a NEW file in the configured local output directory (never overwrites). PNG/SVG/PDF export one slide; PPTX/HTML export all slides and reject slideId. PDF text needs the macOS outlining service. Bridge limit: 24 MiB. Returns absolute path, bytes and SHA-256. Does not save the editable project.", obj({**SESSION, "format": EXPORT_FORMAT, "slideId": STRING, "dpi": {"enum": [150, 300, 600]}}, [*SESSION, "format"])),
-    tool("history", "Undo or redo ONE existing editor history entry. Requires current revision. Read state after an uncertain/timeout result before considering another action.", obj({**REVISION, "action": {"enum": ["undo", "redo"]}}, [*REVISION, "action"])),
-    tool("save", "Save the current editable project using existing persistence. destination=file writes only to an already authorized file, with external-change checks; if unavailable, click Save in the page once. destination=draft stores browser recovery only, not a disk project. Preserves AutoSave preference.", obj({**REVISION, "destination": {"enum": ["file", "draft"]}}, [*REVISION, "destination"])),
+    tool("history", "Undo or redo ONE existing editor history entry. Requires current revision. Read state after an uncertain/timeout result before considering another action.", obj({**REVISION, **STATE_DETAIL, "action": {"enum": ["undo", "redo"]}}, [*REVISION, "action"])),
+    tool("save", "Save the current editable project using existing persistence. destination=file writes only to an already authorized file, with external-change checks; if unavailable, click Save in the page once. destination=draft stores browser recovery only, not a disk project. Preserves AutoSave preference.", obj({**REVISION, **STATE_DETAIL, "destination": {"enum": ["file", "draft"]}}, [*REVISION, "destination"])),
 ]
 
 
 def validate(value, schema, path="arguments"):
     """Validate the deliberately small JSON Schema vocabulary used above."""
+    if schema is OPERATIONS:
+        if not isinstance(value, dict):
+            raise ValueError(path + " must be an operation object.")
+        op = value.get("op")
+        if not isinstance(op, str) or op not in OPERATION_BY_NAME:
+            raise ValueError(path + ".op must name a supported operation.")
+        schema = OPERATION_BY_NAME[op]
     if "oneOf" in schema:
         count = 0
         for branch in schema["oneOf"]:
@@ -176,7 +206,7 @@ def validate(value, schema, path="arguments"):
             except ValueError:
                 pass
         if count != 1:
-            raise ValueError(path + " does not match a supported operation.")
+            raise ValueError(path + " does not match any supported format.")
         return
     if "const" in schema and value != schema["const"] or "enum" in schema and value not in schema["enum"]:
         raise ValueError(path + " has an unsupported value.")
@@ -186,13 +216,17 @@ def validate(value, schema, path="arguments"):
     if kind and not valid[kind]:
         raise ValueError(path + " must be " + kind + ".")
     if kind == "object":
+        for key in schema.get("required", []):
+            if key not in value:
+                raise ValueError(f"{path}.{key} is required.")
         if len(value) < schema.get("minProperties", 0):
+            if value:
+                options = [key for key in schema["properties"] if key not in value]
+                raise ValueError(path + " requires at least one of " + ", ".join(options) + ".")
             raise ValueError(path + " must contain at least one field.")
-        if set(schema.get("required", [])) - set(value):
-            raise ValueError(path + " is missing required fields.")
-        if set(value) - set(schema["properties"]):
-            raise ValueError(path + " contains unsupported fields.")
         for key, child in value.items():
+            if key not in schema["properties"]:
+                raise ValueError(path + " contains unsupported field " + ascii(key)[:80] + ".")
             validate(child, schema["properties"][key], path + "." + key)
     elif kind in {"string", "array"}:
         lower, upper = ("minLength", "maxLength") if kind == "string" else ("minItems", "maxItems")
@@ -201,8 +235,8 @@ def validate(value, schema, path="arguments"):
         if kind == "string" and "pattern" in schema and not re.search(schema["pattern"], value):
             raise ValueError(path + " does not match the required pattern.")
         if kind == "array":
-            for child in value:
-                validate(child, schema["items"], path + "[]")
+            for index, child in enumerate(value):
+                validate(child, schema["items"], f"{path}[{index}]")
     elif kind in {"number", "integer"}:
         if (not -sys.float_info.max <= value <= sys.float_info.max
                 or not schema.get("minimum", float("-inf")) <= value <= schema.get("maximum", float("inf"))
@@ -346,29 +380,42 @@ class EditorClient:
         headers = {"Origin": self.origin, "Content-Type": "application/json"}
         if token:
             headers["X-Figure-Token"] = token
-        body = json.dumps(data, allow_nan=False).encode() if data is not None else None
+        body = None
+        if data is not None:
+            body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
         request = urllib.request.Request(self.origin + path, data=body, headers=headers)
+        command = path == '/api/automation/command'
+        timeout = command_timeout_seconds(data) + 5 if command else 50
+        uncertainty = " The command outcome is unknown. Read state before retrying." if command else ""
         try:
-            with self.opener.open(request, timeout=50) as response:
-                raw = response.read(36 * 1024 * 1024 + 1)
-                if len(raw) > 36 * 1024 * 1024:
-                    raise ValueError("Editor response exceeds the bridge limit.")
+            with self.opener.open(request, timeout=timeout) as response:
+                raw = response.read(MAX_AUTOMATION_BODY + 1)
+                if len(raw) > MAX_AUTOMATION_BODY:
+                    raise ValueError("Editor response exceeds the bridge limit." + uncertainty)
+                # A bounded HTTPResponse.read can return a short body without raising.
+                if response.length:
+                    raise http.client.IncompleteRead(raw, response.length)
                 return json.loads(raw)
         except urllib.error.HTTPError as error:
             try:
                 message = json.loads(error.read(8192)).get("error", str(error))
-            except (ValueError, AttributeError):
-                message = str(error)
+            except (ValueError, AttributeError, OSError, http.client.HTTPException):
+                message = str(error) + uncertainty
             raise ValueError(message) from error
-        except (urllib.error.URLError, TimeoutError) as error:
-            raise ValueError("Cannot reach the local Figure Editor. Start/restart server.py and open the page. If a command was already sent, its outcome may be unknown; read state before retrying.") from error
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeError) as error:
+            raise ValueError("Cannot read a complete response from the local Figure Editor. Check server.py and the open page." + uncertainty) from error
 
     def call(self, name, arguments):
         definition = next((item for item in TOOLS if item["name"] == name), None)
         if definition is None:
             raise ValueError("Unknown Figure Editor tool.")
         validate(arguments, definition["inputSchema"])
-        info = self.request('/api/local')
+        if name == 'figure_get_state':
+            if 'itemIds' in arguments and ('offset' in arguments or 'limit' in arguments):
+                raise ValueError("Use itemIds or offset/limit, not both.")
+            if arguments.get('detail') == 'summary' and {'itemIds', 'offset', 'limit'}.intersection(arguments):
+                raise ValueError("Object filters require detail=slide or full.")
+        info = self.request('/api/local?automation=1')
         if info.get("app") != "figure-editor-local" or not info.get("automation"):
             raise ValueError("Restart the Figure Editor local server to load MCP support.")
         token = info["token"]
@@ -403,7 +450,7 @@ class EditorClient:
                 with destination.open('xb') as stream:
                     stream.write(raw)
                 value.update(path=str(destination), bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
-        content.insert(0, {"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False)})
+        content.insert(0, {"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))})
         return {"content": content, "structuredContent": value, "isError": False}
 
 
@@ -431,7 +478,7 @@ class MCPServer:
             self.initialized = True
             result = {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": {"name": "figure-editor", "version": "0.1.0"},
-                      "instructions": "List sessions, select the intended page, then get_state. Mutations require its exact revision. Use preview_batch to inspect a proposed edit, then batch_edit to apply it in one Undo step. Build editable figures with add_slide, add_shape, add_text and place_asset operations; set_slide configures the canvas. Use duplicate_slide for a new slide variant. Use check_export for format-specific findings before exporting. Distinguish a browser draft from a saved project file. On timeout, inspect state before retrying. All geometry uses CSS px (96 px/inch)."}
+                      "instructions": "List sessions, select the intended page, then get_state. For large projects use detail=summary for status or edit replies and detail=slide or itemIds for objects. Mutations require the exact revision. Inspect preview_batch, then apply_preview by previewId or batch_edit with the same operations in one Undo step. Build editable figures with add_slide, add_shape, add_text and place_asset operations. Use set_slide to configure the canvas and duplicate_slide for a variant. Use check_export before exporting. Distinguish a browser draft from a saved project file. On timeout, inspect state before retrying. All geometry uses CSS px (96 px/inch)."}
         elif method == 'ping':
             result = {}
         elif not self.initialized:
@@ -473,7 +520,10 @@ def main():
         except (ValueError, RecursionError):
             response = server.error(None, -32700, 'Invalid JSON request.')
         if response is not None:
-            print(json.dumps(response, ensure_ascii=False, allow_nan=False), flush=True)
+            sys.stdout.buffer.write(json.dumps(response, ensure_ascii=False, allow_nan=False,
+                                               separators=(',', ':')).encode('utf-8', 'backslashreplace'))
+            sys.stdout.buffer.write(b'\n')
+            sys.stdout.buffer.flush()
 
 
 if __name__ == '__main__':

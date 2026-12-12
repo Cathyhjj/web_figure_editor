@@ -62,13 +62,37 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(AutomationError, 'outcome is unknown'):
                 pending.result()
 
+    def test_cold_pdf_export_can_outlive_idle_timeout_without_extending_edit_deadlines(self):
+        bridge = AutomationBridge()
+        sid = bridge.handle('register', {'summary': SUMMARY})['sessionId']
+        with ThreadPoolExecutor() as pool:
+            for method, params, seconds in [('export', {'format': 'pdf'}, 135),
+                                             ('export', {'format': 'png'}, 45), ('batch_edit', {}, 45)]:
+                sent = time.time()
+                command = pool.submit(bridge.command, {'sessionId': sid, 'method': method, 'params': params})
+                delivery = bridge.handle('poll', {'sessionId': sid, 'summary': SUMMARY})['command']
+                session = bridge.sessions[sid]
+                try:
+                    self.assertAlmostEqual(delivery['expiresAt'] / 1000 - sent, seconds, delta=2)
+                    self.assertLessEqual(session['pending']['deliverBy'] - time.monotonic(), 45)
+                    if seconds > 60:
+                        session['seen'] -= 75
+                        self.assertTrue(bridge.handle('sessions', {})['sessions'][0]['busy'])
+                finally:
+                    bridge.handle('result', {'sessionId': sid, 'commandId': delivery['id'], 'result': {'ok': True}})
+                self.assertEqual(command.result(), {})
+
     def test_expired_and_disconnected_sessions_cannot_receive_edits(self):
         self.bridge.handle('disconnect', {'sessionId': self.session})
         with self.assertRaisesRegex(AutomationError, 'disconnected'):
             self.call()
         new = self.bridge.handle('register', {'summary': SUMMARY})['sessionId']
-        self.bridge.sessions[new]['seen'] -= 100
-        self.assertEqual(self.bridge.handle('sessions', {})['sessions'], [])
+        with patch.object(self.bridge.condition, 'notify_all') as notify:
+            self.bridge.handle('sessions', {})
+            notify.assert_not_called()
+            self.bridge.sessions[new]['seen'] -= 100
+            self.assertEqual(self.bridge.handle('sessions', {})['sessions'], [])
+            notify.assert_called_once()
 
     def test_reconnecting_page_keeps_its_session_id(self):
         self.bridge.handle('disconnect', {'sessionId': self.session})
@@ -135,6 +159,33 @@ class HTTPTests(unittest.TestCase):
         result = client.call('figure_sessions', {})
         self.assertEqual(result['structuredContent']['sessions'][0]['name'], SUMMARY['name'])
         self.assertNotIn(self.http.token, json.dumps(result))
+
+    def test_automation_discovery_skips_optional_probes_and_refreshes_token(self):
+        client = EditorClient(self.http.server_port, self.directory.name)
+        with patch.object(server, 'renderer_tools', return_value=[]) as renderer, \
+                patch.object(server, 'clipboard_ready', return_value=False) as clipboard:
+            info = client.request('/api/local?automation=1')
+            self.assertEqual(info, {'app': 'figure-editor-local', 'version': 1, 'automation': True, 'token': self.http.token})
+            client.call('figure_sessions', {})
+            self.http.token = 'new-server-token'
+            client.call('figure_sessions', {})
+            renderer.assert_not_called()
+            clipboard.assert_not_called()
+            self.assertIn('pptxImport', client.request('/api/local'))
+            renderer.assert_called_once()
+            clipboard.assert_called_once()
+
+    def test_utf8_command_fits_bridge_limit_and_reply_preserves_text(self):
+        client = EditorClient(self.http.server_port, self.directory.name)
+        op = {'op': 'add_text', 'slideId': 'slide', 'properties': {'text': '测' * 19000}}
+        args = {'sessionId': 's', 'expectedRevision': '1:0', 'operations': [op] * 10}
+        # ASCII escaping would expand this valid 570 kB request beyond the 1 MiB command limit.
+        reply = {'name': '实验图 \ud800'}
+        with patch.object(self.http.automation, 'handle', return_value=reply) as handle:
+            result = client.call('figure_batch_edit', args)
+        self.assertEqual(handle.call_args.args[1]['params']['operations'], args['operations'])
+        self.assertEqual(result['structuredContent'], reply)
+        self.assertEqual(json.loads(result['content'][0]['text']), reply)
 
     def test_large_import_command_reaches_only_selected_page_and_returns_metadata(self):
         client = EditorClient(self.http.server_port, self.directory.name, self.directory.name)
@@ -238,6 +289,41 @@ class AssetRootTests(unittest.TestCase):
 
 
 class MCPTests(unittest.TestCase):
+    def test_only_pdf_export_uses_longer_http_timeout(self):
+        client = EditorClient(1, '/tmp/unused')
+        for fmt, seconds in [('pdf', 140), ('svg', 50)]:
+            with patch.object(client.opener, 'open') as opener:
+                response = opener.return_value.__enter__.return_value
+                response.read.return_value, response.length = b'{}', 0
+                client.request('/api/automation/command', {'method': 'export', 'params': {'format': fmt}})
+                self.assertEqual(opener.call_args.kwargs['timeout'], seconds)
+
+    def test_state_filters_and_apply_preview_are_checked_before_dispatch(self):
+        client = EditorClient(1, '/tmp/unused')
+        read = {'sessionId': 's'}
+        apply = {**read, 'expectedRevision': '1:0', 'previewId': 'preview'}
+        with patch.object(client, 'request', side_effect=AssertionError('must not connect')):
+            for invalid in ({'detail': 'raw'}, {'itemIds': []}, {'offset': -1}, {'limit': 2001},
+                            {'itemIds': ['a'], 'offset': 0}, {'limit': 1, 'detail': 'summary'}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    client.call('figure_get_state', {**read, **invalid})
+            for invalid in ({k: v for k, v in apply.items() if k != 'expectedRevision'},
+                            {**apply, 'previewId': ''}, {**apply, 'operations': []}, {**apply, 'detail': 'raw'}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    client.call('figure_apply_preview', invalid)
+
+    def test_interrupted_commands_report_uncertainty_without_replay(self):
+        client = EditorClient(1, '/tmp/unused')
+        for failure in (ConnectionResetError(), http.client.IncompleteRead(b'{'), None):
+            with self.subTest(failure=failure), patch.object(client.opener, 'open') as open_request:
+                response = open_request.return_value.__enter__.return_value
+                response.read.side_effect = failure
+                response.read.return_value = b'{}'
+                response.length = 2  # Premature EOF despite a parseable prefix.
+                with self.assertRaisesRegex(ValueError, 'outcome is unknown'):
+                    client.request('/api/automation/command', {'method': 'history'}, 'test')
+                open_request.assert_called_once()
+
     def test_invalid_protocol_version_does_not_crash_the_server(self):
         instance = MCPServer(None)
         for version in ([], {}, None):
@@ -249,14 +335,15 @@ class MCPTests(unittest.TestCase):
         messages = [{'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-11-25'}},
                     {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
                     {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
-                    {'jsonrpc': '2.0', 'id': 3, 'method': 'not-supported'}]
+                    {'jsonrpc': '2.0', 'id': '测试\ud800', 'method': 'not-supported'}]
         result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'figure_mcp.py')],
                                 input='\n'.join(json.dumps(m) for m in messages) + '\n{broken\n', text=True, capture_output=True, check=True)
         replies = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(replies), 4)
         self.assertEqual(replies[0]['result']['protocolVersion'], '2025-11-25')
         tools = {tool['name']: tool for tool in replies[1]['result']['tools']}
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 14)
+        self.assertFalse(tools['figure_apply_preview']['annotations']['readOnlyHint'])
         self.assertTrue(tools['figure_inspect_svg']['annotations']['readOnlyHint'])
         self.assertTrue(tools['figure_check_sources']['annotations']['readOnlyHint'])
         self.assertFalse(tools['figure_import_assets']['annotations']['readOnlyHint'])
@@ -265,6 +352,7 @@ class MCPTests(unittest.TestCase):
         self.assertTrue(tools['figure_check_export']['annotations']['readOnlyHint'])
         self.assertFalse(tools['figure_duplicate_slide']['annotations']['readOnlyHint'])
         self.assertEqual(replies[2]['error']['code'], -32601)
+        self.assertEqual(replies[2]['id'], '测试\ud800')
         self.assertEqual(replies[3]['error']['code'], -32700)
         self.assertEqual(result.stderr, '')
 
@@ -354,7 +442,7 @@ class MCPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             client = EditorClient(1, directory)
             value = {'data': base64.b64encode(b'<svg/>').decode(), 'mimeType': 'image/svg+xml', 'renderedRevision': '1:0'}
-            with patch.object(client, 'request', side_effect=lambda path, *args: {'app': 'figure-editor-local', 'automation': True, 'token': 'test'} if path == '/api/local' else value):
+            with patch.object(client, 'request', side_effect=lambda path, *args: {'app': 'figure-editor-local', 'automation': True, 'token': 'test'} if path == '/api/local?automation=1' else value):
                 first = client.call('figure_export', {'sessionId': 's', 'format': 'svg'})['structuredContent']
                 second = client.call('figure_export', {'sessionId': 's', 'format': 'svg'})['structuredContent']
             self.assertNotEqual(first['path'], second['path'])

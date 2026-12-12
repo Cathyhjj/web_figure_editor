@@ -73,6 +73,24 @@ try {
   await page.locator('#redo').click(); assert.deepEqual((await save()).slides[0].items,moved.slides[0].items);
   pass('pointerdown then movement records one full drag and updates inspector geometry');
 
+  await selectLayer('rectangle');
+  await page.locator('[data-layer="picture"] .layer-select').click({ modifiers: ['Shift'] });
+  const from = await center('rectangle');
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(from.x + 32, from.y + 16, { steps: 4 });
+  const live = await page.evaluate(() => ['rectangle', 'picture'].map(id =>
+    document.querySelector('#stage [data-item="' + id + '"]').transform.baseVal.getItem(0).matrix.e));
+  await page.mouse.up();
+  const group = (await save()).slides[0].items, previous = moved.slides[0].items;
+  const dx = group[0].x - previous[0].x;
+  assert.ok(dx > 0 && Math.abs(group[2].x - previous[2].x - dx) < 0.01);
+  assert.ok(Math.abs(live[0] - group[0].x) < 0.01 && Math.abs(live[1] - group[2].x) < 0.01);
+  assert.deepEqual(group[1], previous[1]);
+  await page.locator('#undo').click();
+  assert.deepEqual((await save()).slides[0].items, previous);
+  pass('a group drag moves the selected live nodes together and undoes in one step');
+
   await selectLayer('rectangle'); await sizeTab();
   await field('x').fill('210'); await field('x').dispatchEvent('change');
   assert.equal((await save()).slides[0].items[0].x,210);

@@ -24,7 +24,7 @@ python3 figure_cli.py setup
 | 工具 | 支持的操作 |
 | --- | --- |
 | `figure_sessions` | 列出已连接页面及项目摘要；每次明确选择 `sessionId`，不会自动猜测标签页。 |
-| `figure_get_state` | 读取项目和页摘要、指定页上的对象和选择、revision、Undo 数量和保存状态。素材条目包含已记录的相对路径、指纹和跨页使用位置 `usedBy`。 |
+| `figure_get_state` | 默认返回指定页的全部对象和整个素材库（含跨页引用 `usedBy`）。可用 `detail` 控制返回内容、用 `itemIds` 指定对象，或用 `offset` 和 `limit` 分页。 |
 | `figure_import_assets` | 使用当前 `expectedRevision` 和 `paths` 将指定的 SVG、PNG、JPEG 导入素材库。一次最多 32 个文件、合计 24 MiB，返回每个文件的 `assetId`、SHA-256 指纹及 `imported` 或 `reused`。含新素材的一批导入可一次撤销。 |
 | `figure_check_sources` | 只读比较项目记录的指纹与当前源文件。默认检查整个素材库，也可用 `assetIds` 指定素材。每项的 `usedBy` 列出引用它的页和对象，包括隐藏对象。 |
 | `figure_inspect_svg` | 读取指定 `slideId`、`itemId` 对应的 SVG 元素路径、可编辑属性和直接文字片段，返回 `revision` 与 `assetId`。用 `offset`、`limit` 分页，默认 50、最多 100 个节点。 |
@@ -32,10 +32,13 @@ python3 figure_cli.py setup
 | `figure_duplicate_slide` | 按指定的 `slideId` 复制整页，可用 `name` 命名。副本插在原页之后并成为当前页。返回 `newSlideId` 和原对象到新对象的 `itemIdMap`。 |
 | `figure_preview` | 当前或指定 slide 的 PNG 预览，最长边可设 256–1600 px；返回图片与渲染时的 revision。 |
 | `figure_preview_batch` | 在临时副本上试跑与 `figure_batch_edit` 相同的操作，返回指定页的 PNG 和起始版本 `baseRevision`。每次调用可查看一个方案。 |
+| `figure_apply_preview` | 看过预览后，传入同一 `sessionId`、`previewId` 和 `expectedRevision=baseRevision`，即可应用该方案的全部操作，包括其他页的修改。支持一次 Undo。 |
 | `figure_check_export` | 按导出格式和最终印刷宽度检查位图有效 DPI、对象越界和缺失的 HTML 快照。返回页与对象 ID、测量值和告警，供导出前核对。 |
 | `figure_export` | PNG／SVG／PDF 导出一页，PPTX／HTML 导出全部页；写入导出目录中的新文件，返回绝对路径、大小和 SHA-256，不覆盖已有文件。 |
 | `figure_history` | 一次 Undo 或 Redo，使用编辑器原有历史。 |
 | `figure_save` | `destination=file` 保存到已授权项目文件；`destination=draft` 只保存浏览器恢复草稿。 |
+
+**大项目建议按需读取。** 只查版本、页列表或保存状态用 `detail="summary"`，需要页内对象用 `detail="slide"`，需要素材路径、指纹及全项目引用用 `detail="full"`。批量编辑、应用预览、复制页面、撤销重做和保存也可传 `detail="summary"` 缩小回执。详见[按需读取和应用预览](docs/agent-workflow.md#大项目按需读取和应用预览)。
 
 用 `figure_sessions` 选择页面，再用 `figure_get_state` 读取素材、对象和 `revision`。调用 `figure_batch_edit`、`figure_history` 或 `figure_save` 时，把该版本传入 `expectedRevision`。每个操作都要指定 `slideId`。修改已有对象用 `itemIds`，从素材库放置图用 `assets[].id` 作为 `assetId`。位置和尺寸以 **CSS px（96 px = 1 inch）** 计。放置时省略 `properties` 会使用页面 Place 按钮的默认尺寸和位置。只指定宽或高会保持比例，同时指定两者允许拉伸。对齐和分布适用于未旋转的对象，旋转对象可用 `set` 定位。指定 `gap` 时从最前面的对象起等距排列，省略时保留整体两端位置。
 
@@ -77,7 +80,7 @@ SVG 修改会先校验和解码，再为选中对象创建独立素材，返回 
 
 - **投稿前检查。** “按 PDF 最终宽 85 mm、位图至少 300 DPI 检查第 2 页。” 在 `figure_check_export` 中指定 `format`、`finalWidthMm` 和 `minRasterDpi`。阈值默认为 300。有效 DPI 按裁切后可见的源像素和实际印刷尺寸计算，横纵两个方向取较低值。矢量对象单独列出。省略 `slideId` 时，PNG、SVG、PDF 检查当前页，PPTX 和 HTML 检查整份项目。
 - **制作修订版。** “复制 Figure 3，命名为 Reviewer 2，只替换副本的 b 面板。” 用项目当前版本调用 `figure_duplicate_slide`，再用它返回的 `newSlideId`、`itemIdMap[原对象ID]` 和新 `revision` 做 `swap_asset`。两页共享素材库，各自保留独立的布局和参考线。复制和换图分别可撤销。
-- **比较排版。** “分别预览 2×2 和横排方案。” 对同一 `expectedRevision` 分别调用 `figure_preview_batch`，每个方案提交自己的 `operations` 并指定要看的 `slideId`。试排只返回标有 `proposed: true` 的图片，不写草稿或历史。选定后，将该方案的原始操作和同一版本传给 `figure_batch_edit`。版本已变化时，重新读取状态后再试排。
+- **比较排版。** “分别预览 2×2 和横排方案。” 对同一 `expectedRevision` 分别调用 `figure_preview_batch`，每个方案提交自己的 `operations` 并指定要看的 `slideId`。试排不写草稿或历史。选定后，用该方案的 `previewId` 调用 `figure_apply_preview`，或将原始操作和同一版本传给 `figure_batch_edit`。版本已变化时，重新读取状态后再试排。
 
 除明确的 `set_locked` 操作外，锁定对象会拒绝整批修改；过期 revision、正在拖拽／输入文字／绘图／执行文件操作或打开的模态窗口也会拒绝冲突操作。先完成当前编辑，再读取最新状态。刷新、暂停和重新打开页面会产生新的 session；若命令超时且已投递，其结果可能未知，应先查询状态，避免重复执行。
 
@@ -85,7 +88,9 @@ MCP 不会打开原生文件选择器或请求新的文件权限。首次保存�
 
 预览／导出复用现有渲染器和格式限制：HTML 图表使用已保存快照，视频使用封面；PDF 文字仍需 macOS 本地轮廓服务。AI 桥单次导出最多 **24 MiB**，更大的文件使用页面 Export。桥仅监听 loopback，复用同源、Host 与随机 token 检查，不提供远程公网端点。
 
-验证：`npm test`；`python3 -m unittest discover -s tests -p 'test_automation.py'`；`npm run test:automation`。最后一项需要 Playwright 和 Chrome（可用 `PLAYWRIGHT_MODULE` 指定已安装模块），会自动启动随机测试端口，使用隔离浏览器、合成项目和临时导出目录，不连接你的日常编辑页面。
+验证可运行 `npm test`、`python3 -m unittest discover -s tests -p 'test_automation.py'`、`python3 -m unittest discover -s tests -p 'test_figure_cli.py'` 和 `npm run test:automation`。浏览器测试需要 Playwright 和 Chrome（可用 `PLAYWRIGHT_MODULE` 指定已安装模块），会自动启动随机测试端口，使用隔离浏览器、合成项目和临时导出目录，不连接你的日常编辑页面。
+
+运行 `npm run test:automation -- --benchmark` 可单独测速。脚本用 40 页、6,000 个对象、100 个合成素材预热 2 轮，再测 11 轮，报告从发送 stdio 请求到解析返回值的耗时中位数及 MCP 结果的 JSON 字节数。另测 150 个对象同时拖动时的事件处理耗时，不含浏览器绘制时间。
 
 ### 精确排版与辅助线
 

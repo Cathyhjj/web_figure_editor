@@ -1,4 +1,4 @@
-import { cloneDeck, createAssetItem, deckAssetUsage, validateDeck, slideProject } from './deck.js';
+import { cloneSlide, createAssetItem, deckAssetUsage, validateDeck, slideProject } from './deck.js';
 import { uid, exportPNG, projectToSVG } from './core.js';
 import { exportPDF } from './pdf.js';
 import { exportPPTX } from './pptx.js';
@@ -88,8 +88,11 @@ function configureSlide(slide, op) {
 }
 function targets(slide, ids, { allowLocked = false } = {}) {
   if (!Array.isArray(ids) || !ids.length || ids.length > 2000 || new Set(ids).size !== ids.length) fail('itemIds must contain unique object IDs.');
+  // Index only this operation: earlier operations may have removed or added items.
+  const byId = ids.length > 1 ? new Map() : null;
+  if (byId) for (const item of slide.items) if (!byId.has(item.id)) byId.set(item.id, item);
   return ids.map(id => {
-    const item = slide.items.find(item => item.id === id);
+    const item = byId ? byId.get(id) : slide.items.find(item => item.id === id);
     if (!item) fail(`Object ${id} does not exist on slide ${slide.id}.`);
     if (item.locked && !allowLocked) fail(`Object ${id} is locked. Use set_locked or unlock it in the editor first.`);
     return item;
@@ -99,7 +102,10 @@ function targets(slide, ids, { allowLocked = false } = {}) {
 /** Prepare the entire batch without changing the live document. */
 export function prepareBatch(project, operations) {
   if (!Array.isArray(operations) || !operations.length || operations.length > 200) fail('Supply 1–200 operations.');
-  const next = cloneDeck(project), changed = new Set(), created = [], deleted = [], duplicatedItems = [];
+  // Copy each touched slide on its first write. Existing assets are immutable
+  // here, and validateDeck still checks and canonicalizes the entire result.
+  const next = { ...project, slides: [...project.slides], assets: [...project.assets] };
+  const changed = new Set(), created = [], deleted = [], duplicatedItems = [];
   const createdAssetIds = [], assetReplacements = [], warnings = [];
   const createdSlideIds = [], changedSlideIds = new Set();
   for (const op of operations) {
@@ -135,8 +141,10 @@ export function prepareBatch(project, operations) {
       createdSlideIds.push(slide.id); changedSlideIds.add(slide.id);
       continue;
     }
-    const slide = next.slides.find(slide => slide.id === op.slideId);
-    if (!slide) fail(`Unknown slide: ${op.slideId}.`);
+    const index = next.slides.findIndex(slide => slide.id === op.slideId);
+    if (index < 0) fail(`Unknown slide: ${op.slideId}.`);
+    if (!changedSlideIds.has(op.slideId)) next.slides[index] = cloneSlide(next.slides[index]);
+    const slide = next.slides[index];
     changedSlideIds.add(slide.id);
     if (op.op === 'set_slide') {
       if (op.name === undefined && op.canvas === undefined) fail('Supply a slide name or canvas properties.');
@@ -299,25 +307,59 @@ export async function checkSources(project, assetIds, ensureActive) {
   return sources;
 }
 
+export function validateStateDetail(detail) {
+  if (detail !== undefined && !['full', 'slide', 'summary'].includes(detail)) fail('detail must be full, slide or summary.');
+}
+
+/** Project in layer order, before building object metadata or indexing asset usage. */
+function stateItems(slide, { itemIds, offset, limit }, result) {
+  if (itemIds !== undefined) {
+    if (offset !== undefined || limit !== undefined) fail('Use itemIds or offset/limit, not both.');
+    const requested = new Set(targets(slide, itemIds, { allowLocked: true }));
+    return slide.items.filter(item => requested.has(item));
+  }
+  if (offset === undefined && limit === undefined) return slide.items;
+  if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) fail('offset must be a nonnegative integer.');
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 2000)) fail('limit must be 1–2000.');
+  result.offset = offset ?? 0;
+  const end = result.offset + (limit ?? 2000);
+  result.nextOffset = end < slide.items.length ? end : null;
+  return slide.items.slice(result.offset, end);
+}
+
 /** State is intentionally free of embedded images, HTML scripts and file handles. */
-export function describeProject(project, slideId = project.activeSlideId) {
+export function describeProject(project, slideId = project.activeSlideId, options = {}) {
   const slide = project.slides.find(slide => slide.id === slideId);
   if (!slide) fail(`Unknown slide: ${slideId}.`);
-  const visibleFields = ['id', 'type', ...fields, 'locked', 'hidden', 'assetId', 'crop', 'imageFit',
-    'fillGradient', 'strokeGradient', 'connector', 'connectorFlipX', 'connectorFlipY'];
-  const usage = deckAssetUsage(project);
-  return {
+  const filtered = options.itemIds !== undefined || options.offset !== undefined || options.limit !== undefined;
+  validateStateDetail(options.detail);
+  const detail = options.detail ?? (filtered ? 'slide' : 'full');
+  if (filtered && detail === 'summary') fail('Object filters require detail=slide or full.');
+  const state = {
     project: { id: project.id, name: project.name }, activeSlideId: project.activeSlideId,
     slides: project.slides.map(page => ({ id: page.id, name: page.name, canvas: { ...page.canvas }, itemCount: page.items.length })),
-    slide: { id: slide.id, name: slide.name, canvas: { ...slide.canvas }, items: slide.items.map(item => Object.fromEntries(visibleFields.filter(key => key in item).map(key => [key, item[key]]))) },
-    assets: project.assets.map(asset => ({
-      id: asset.id, name: asset.name, mime: asset.mime, width: asset.width, height: asset.height,
-      sourceKind: asset.sourceKind,
-      ...(asset.sourceOrigin !== undefined ? { sourceOrigin: asset.sourceOrigin } : {}),
-      ...sourceMetadata(asset),
-      usedBy: usage.get(asset.id),
-    })),
+    slide: { id: slide.id, name: slide.name, canvas: { ...slide.canvas } },
   };
+  if (filtered || detail !== 'full') {
+    state.detail = detail;
+    state.assetCount = project.assets.length;
+    state.slide.itemCount = slide.items.length;
+  }
+  if (detail === 'summary') return state;
+  const visibleFields = ['id', 'type', ...fields, 'locked', 'hidden', 'assetId', 'crop', 'imageFit',
+    'fillGradient', 'strokeGradient', 'connector', 'connectorFlipX', 'connectorFlipY'];
+  state.slide.items = stateItems(slide, options, state.slide).map(item =>
+    Object.fromEntries(visibleFields.filter(key => key in item).map(key => [key, item[key]])));
+  if (detail === 'slide') return state;
+  const usage = deckAssetUsage(project);
+  state.assets = project.assets.map(asset => ({
+    id: asset.id, name: asset.name, mime: asset.mime, width: asset.width, height: asset.height,
+    sourceKind: asset.sourceKind,
+    ...(asset.sourceOrigin !== undefined ? { sourceOrigin: asset.sourceOrigin } : {}),
+    ...sourceMetadata(asset),
+    usedBy: usage.get(asset.id),
+  }));
+  return state;
 }
 
 export async function renderAutomation(project, params, preview = false) {

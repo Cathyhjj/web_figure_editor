@@ -5,9 +5,18 @@ import threading
 import time
 
 MAX_AUTOMATION_BODY = 36 * 1024 * 1024
+COMMAND_TIMEOUT = 45
+# pdf.js permits 120 s for native text outlines, plus discovery and rendering.
+PDF_EXPORT_TIMEOUT = 135
 METHODS = {"get_state", "import_assets", "check_sources", "inspect_svg", "batch_edit", "duplicate_slide", "preview", "preview_batch",
-           "check_export", "export", "history", "save"}
+           "apply_preview", "check_export", "export", "history", "save"}
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{32}")
+
+
+def command_timeout_seconds(command):
+    if command.get("method") == "export" and command.get("params", {}).get("format") == "pdf":
+        return PDF_EXPORT_TIMEOUT
+    return COMMAND_TIMEOUT
 
 
 class AutomationError(Exception):
@@ -29,7 +38,7 @@ def summary(value):
 
 
 class AutomationBridge:
-    def __init__(self, *, command_timeout=45, poll_timeout=10, session_timeout=60):
+    def __init__(self, *, command_timeout=None, poll_timeout=10, session_timeout=60):
         self.condition = threading.Condition()
         self.sessions = {}
         self.command_timeout = command_timeout
@@ -38,10 +47,16 @@ class AutomationBridge:
 
     def _prune(self):
         now = time.monotonic()
+        count = len(self.sessions)
         for key, session in list(self.sessions.items()):
+            pending = session["pending"]
+            # The page cannot send another poll while a delivered export is running.
+            if pending and pending["delivered"] and now < pending["deadline"]:
+                continue
             if now - session["seen"] > self.session_timeout:
                 del self.sessions[key]
-        self.condition.notify_all()
+        if len(self.sessions) != count:
+            self.condition.notify_all()
 
     def _session(self, identifier):
         if not isinstance(identifier, str) or identifier not in self.sessions:
@@ -105,7 +120,7 @@ class AutomationBridge:
                     if self._session(data["sessionId"]) is not session:
                         raise AutomationError(404, "Page disconnected or expired. List sessions and read state again.")
                     pending = session["pending"]
-                    if pending and not pending["delivered"] and time.monotonic() < pending["deadline"]:
+                    if pending and not pending["delivered"] and time.monotonic() < pending["deliverBy"]:
                         pending["delivered"] = True
                         return {"command": {key: pending[key] for key in ("id", "method", "params", "expiresAt")}}
                     remaining = deadline - time.monotonic()
@@ -125,9 +140,11 @@ class AutomationBridge:
             session = self._session(data["sessionId"])
             if session["pending"]:
                 raise AutomationError(409, "This page is executing another command. Read state before retrying.")
+            timeout = command_timeout_seconds(data) if self.command_timeout is None else self.command_timeout
+            started = time.monotonic()
             pending = {"id": secrets.token_urlsafe(24), "method": data["method"], "params": data["params"],
-                       "deadline": time.monotonic() + self.command_timeout,
-                       "expiresAt": int((time.time() + self.command_timeout) * 1000),
+                       "deliverBy": started + min(timeout, COMMAND_TIMEOUT), "deadline": started + timeout,
+                       "expiresAt": int((time.time() + timeout) * 1000),
                        "delivered": False, "result": None}
             session["pending"] = pending
             self.condition.notify_all()
@@ -135,7 +152,7 @@ class AutomationBridge:
                 while pending["result"] is None:
                     if self._session(data["sessionId"]) is not session:
                         raise AutomationError(404, "Page reconnected while the command was pending. Read state before retrying.")
-                    remaining = pending["deadline"] - time.monotonic()
+                    remaining = pending["deadline" if pending["delivered"] else "deliverBy"] - time.monotonic()
                     if remaining <= 0:
                         detail = "It was delivered; the outcome is unknown. Read state before retrying any edit." if pending["delivered"] else "It was not delivered and will not execute."
                         raise AutomationError(504, "Editor command timed out. " + detail)

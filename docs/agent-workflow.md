@@ -23,7 +23,7 @@ python3 figure_cli.py --asset-root "/你的素材目录" setup
 1. `figure_sessions` 找到目标页面，再用 `figure_get_state` 获取 `sessionId`、`revision` 和已有 ID。多个页面时按项目确定目标。
 2. 将 [examples/agent-composition.json](../examples/agent-composition.json) 复制为工作文件，填入实际 session 和 revision。示例完全由原生文字、矩形和箭头组成，不需要导入素材。若 `editable-workflow` 已存在，换一个新的 slide ID，并同步后续操作。
 3. 用相同参数调用 `figure_preview_batch`，查看图像。预览默认显示批次结束时的活动页，因此能直接预览尚未创建的新页。
-4. 用相同操作和 revision 调用 `figure_batch_edit`。新页自动选中，结果返回 `createdSlideIds`、`createdItemIds` 和新的 revision。整个批次只占一个 Undo 步骤。
+4. 确认后调用 `figure_apply_preview`，也可用相同操作和 revision 调用 `figure_batch_edit`。新页自动选中，结果返回 `createdSlideIds`、`createdItemIds` 和新的 revision。整个批次只占一个 Undo 步骤。
 5. 在前端继续调节；下一次 agent 修改前重新读取状态。
 
 | 操作 | 用法 |
@@ -35,6 +35,34 @@ python3 figure_cli.py --asset-root "/你的素材目录" setup
 | `set` | 用 `itemIds` 修改现有对象。形状支持 `fill`、`fillOpacity`、`stroke`、`strokeWidth`、`strokeOpacity`、`strokeDash`；图片支持描边属性。设置 `fill` / `stroke` 会清除该通道的渐变，使用指定纯色。 |
 
 画布几何统一为 CSS px，96 px = 1 inch；毫米乘以 `96 / 25.4` 可换算为 px。设置画布宽高时允许 64–8000 px，与前端画布控件一致。横线/水平箭头使用 `height: 0`，竖线使用 `width: 0`，斜线可用正宽高和旋转。透明度为 0–1，`strokeDash` 为 `solid` / `dash` / `dot`，圆角矩形的 `cornerRadius` 为短边的 0–0.5 倍。`fill` 不适用于线条，`cornerRadius` 只适用于 `roundRect`。
+
+### 大项目按需读取和应用预览
+
+只查状态时，把 `detail` 设为 `summary`。返回项目 ID、各页的名称和对象总数、目标页画布、素材数、选择、版本、忙碌状态、历史记录数和保存状态。下列选项适用于 MCP 和 CLI。
+
+| 需要的信息 | `get_state` 参数（均需传入 `sessionId`，省略 `slideId` 时使用活动页） |
+| --- | --- |
+| 一个页面的对象，不含素材库 | `{"detail":"slide"}` |
+| 复制引用中的指定图层 | `{"slideId":"目标页ID","itemIds":["对象ID"]}`。返回顺序与图层顺序一致，缺失或重复 ID 会报错。引用中没有选中对象时省略 `itemIds`。 |
+| 分页读取对象 | `{"offset":0,"limit":50}`。用 `slide.nextOffset` 继续，值为 `null` 时结束。确认各页的 `revision` 相同。 |
+| 对象和完整素材库（含跨页引用） | `{"detail":"full"}`，也是无筛选时的默认行为。 |
+
+`itemIds` 和分页互斥。有筛选时默认使用 `slide`，需要素材信息可显式指定 `full`。读取非活动页不会切换页面，`selectedItemIds` 仍对应当前活动页。
+
+看过 `preview_batch` 的图片并核对 `affectedSlideIds` 后，若 `currentRevision` 仍等于 `baseRevision`，可直接用返回的 ID 调用 `apply_preview`。
+
+```json
+{
+  "sessionId": "同一页面的会话ID",
+  "expectedRevision": "预览返回的baseRevision",
+  "previewId": "选中方案的previewId",
+  "detail": "summary"
+}
+```
+
+页面只在内存中保留最近三个成功预览的操作。版本变化、断开连接或刷新会使 ID 失效。应用时会重新校验并执行整批操作，包括预览图之外的页面。新对象 ID 以应用结果为准。版本变化后请重读状态并重新预览。超时后先查询状态，避免重复应用。
+
+`batch_edit`、`apply_preview`、`duplicate_slide`、`history` 和 `save` 均支持相同的 `detail` 选项。精简回执保留操作结果，例如新建对象 ID、换图告警和新的版本。保存结果中的状态位于 `state`。
 
 ## 3. 科学绘图与修改源图
 
@@ -97,8 +125,10 @@ python3 figure_cli.py --asset-root /absolute/path/plot-output call import_assets
 
 需要让 agent 接着改时，选中图层，多选可用 Shift 加点。点击 **Layers → Copy AI reference**，将引用和修改要求一起粘贴给 Codex 或 Claude Code。例如：“只把这两张图等宽、顶部对齐，保留我刚调好的裁剪。” 没有选中图层时，复制的是当前页引用。
 
-Agent 用引用里的 `sessionId`、`slideId` 调用 `figure_get_state`，核对 `project.id` 和所选对象 ID，按当前 revision 预览和应用。引用记录点击复制时的对象。换选图层后可重新复制。标签页重连会生成新 session，需从目标页复制新引用。
+Agent 用引用里的 `sessionId`、`slideId` 调用 `figure_get_state`，核对 `project.id` 和所选对象 ID，按当前 revision 预览和应用。引用记录点击复制时的对象。换选图层后可重新复制。短暂网络中断后页面会尝试恢复原 session。手动暂停后重连或刷新会生成新 session，需从目标页复制新引用。
 
 首次保存 `.figure.json` 时在页面点击 **Save** 选择文件；之后 `figure_save(destination="file")` 可以保存到该已授权文件。`destination="draft"` 只保存浏览器恢复草稿。导出的 PNG/PDF 等不是可继续编辑的项目文件。
 
 最后运行 `figure_check_export` 检查目标格式、越界对象和有效位图 DPI，再调用 `figure_export`。若命令超时，先读状态确认是否已执行，再决定下一步。
+
+macOS 首次导出含文字的 PDF 需要编译本地字体轮廓程序。Swift 可复用系统模块缓存，编译后的辅助程序只在当前服务进程内复用。普通命令和等待页面接收命令的时限仍为 45 秒。已投递的 PDF 导出从发起命令起最多等待 135 秒，适配器的 HTTP 时限为 140 秒。外部 MCP 客户端若配置了更短的时限，仍可能提前结束等待。

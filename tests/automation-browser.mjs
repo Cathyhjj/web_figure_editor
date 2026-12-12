@@ -29,7 +29,8 @@ createInterface({ input: mcp.stdout }).on('line', line => {
 function rpc(method, params = {}) {
   return new Promise((resolve, reject) => {
     const id = ++sequence;
-    pending.set(id, { resolve, timer: setTimeout(() => { pending.delete(id); reject(new Error('MCP request timed out: ' + method)); }, 60000) });
+    const timeout = params.name === 'figure_export' && params.arguments.format === 'pdf' ? 150000 : 60000;
+    pending.set(id, { resolve, timer: setTimeout(() => { pending.delete(id); reject(new Error('MCP request timed out: ' + method)); }, timeout) });
     mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
   });
 }
@@ -704,6 +705,11 @@ async function checkProposedLayouts(page, sessionId, source, before) {
   const state = async (slideId) => (await call('get_state', { sessionId, slideId })).structuredContent;
   const fileBefore = await readTestProject(page);
   const sourceBefore = await state(source.id);
+  const filtered = (await call('get_state', { sessionId, slideId: source.id, itemIds: ['panel'] })).structuredContent;
+  assert.deepEqual(filtered.slide.items, sourceBefore.slide.items.filter(item => item.id === 'panel'));
+  assert.equal(filtered.activeSlideId, before.activeSlideId);
+  assert.equal(filtered.assets, undefined);
+  await call('get_state', { sessionId, itemIds: ['panel'] }, /does not exist/);
   const options = { sessionId, expectedRevision: before.revision, slideId: source.id, maxSize: 1600 };
   const layout = (width, positions) => [
     { op: 'set', slideId: source.id, itemIds: ['outside'], properties: { x: 52, y: 30, width: 450, text: 'Four-panel layout', fontSize: 28 } },
@@ -722,6 +728,7 @@ async function checkProposedLayouts(page, sessionId, source, before) {
   const rowPreview = await call('preview_batch', { ...options, operations: row });
   for (const { structuredContent: info } of [gridPreview, rowPreview]) {
     assert.equal(info.proposed, true); assert.equal(info.baseRevision, before.revision);
+    assert.ok(info.previewId);
     assert.equal(info.currentRevision, before.revision);
     assert.equal(info.createdItemIds, undefined); assert.equal(info.changedItemIds, undefined);
   }
@@ -729,10 +736,26 @@ async function checkProposedLayouts(page, sessionId, source, before) {
   await checkImagePixels(page, rowPreview, 'proposed-row.png', rowSamples);
   await call('preview_batch', { ...options, expectedRevision: 'outdated', operations: grid }, /revision changed/i);
   await call('preview_batch', { ...options, operations: [...row, { ...row[0], itemIds: ['missing'] }] }, /missing|does not exist/i);
-  assert.deepEqual(await state(), before);
-  assert.deepEqual(await state(source.id), sourceBefore);
+  // Browser heap usage and elapsed time can change while rendering a read-only preview.
+  const stableState = snapshot => {
+    const { jsHeapMB, uptimeSeconds, ...diagnostics } = snapshot.diagnostics;
+    return { ...snapshot, diagnostics };
+  };
+  assert.deepEqual(stableState(await state()), stableState(before));
+  assert.deepEqual(stableState(await state(source.id)), stableState(sourceBefore));
   assert.deepEqual(await readTestProject(page), fileBefore);
-  const applied = (await call('batch_edit', { sessionId, expectedRevision: before.revision, operations: grid })).structuredContent;
+  const apply = { sessionId, expectedRevision: before.revision, previewId: gridPreview.structuredContent.previewId, detail: 'summary' };
+  await call('apply_preview', { ...apply, previewId: 'missing' }, /expired previewId/);
+  await call('apply_preview', { ...apply, expectedRevision: 'old' }, /revision changed/);
+  await page.locator('#export-open').click();
+  await call('apply_preview', apply, /Close the open dialog/);
+  await page.locator('#export-cancel').click();
+  const applied = (await call('apply_preview', apply)).structuredContent;
+  assert.equal(applied.slide.items, undefined);
+  assert.equal(applied.assets, undefined);
+  assert.deepEqual(applied.changedSlideIds, [source.id]);
+  await call('apply_preview', apply, /revision changed/);
+  await call('apply_preview', { ...apply, expectedRevision: applied.revision, previewId: rowPreview.structuredContent.previewId }, /expired previewId/);
   assert.equal(applied.history.undo, before.history.undo + 1); assert.equal(applied.createdItemIds.length, 7);
   await checkPreviewPixels(page, sessionId, await state(source.id), 'applied-grid.png', gridSamples);
   assert.deepEqual(await readFile(join(output, 'applied-grid.png')), await readFile(join(output, 'proposed-grid.png')));
@@ -780,21 +803,26 @@ async function checkSlideCopy(page, sessionId, source, before) {
   assert.equal(removed.activeSlideId, before.activeSlideId);
   pass('duplicate an inactive slide with new object and guide IDs, swap only its copy, then undo swap and duplication independently');
 }
-try {
-  assert.equal((await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'integration-test', version: '1' } })).result.serverInfo.name, 'figure-editor');
-  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+async function integration(page, sessionId) {
   const toolNames = (await rpc('tools/list')).result.tools.map(tool => tool.name);
-  assert.equal(toolNames.length, 13);
+  assert.equal(toolNames.length, 14);
+  assert.ok(toolNames.includes('figure_apply_preview'));
   assert.ok(toolNames.includes('figure_inspect_svg'));
   assert.ok(toolNames.includes('figure_import_assets') && toolNames.includes('figure_check_sources'));
-  const { page } = await newPage();
-  const sessionId = (await sessions(1))[0].sessionId;
   const deck = fixture();
   await page.locator('#project-input').setInputFiles({ name: 'synthetic.figure.json', mimeType: 'application/json', buffer: Buffer.from(serializeDeck(deck)) });
   await page.waitForFunction(() => !document.querySelector('#open-project').disabled);
   const state = async () => (await call('get_state', { sessionId })).structuredContent;
   const initial = await state(), slideId = initial.activeSlideId;
   assert.equal(initial.project.name, deck.name); assert.equal(initial.slide.items.length, 3);
+  const summary = (await call('get_state', { sessionId, detail: 'summary' })).structuredContent;
+  assert.equal(summary.revision, initial.revision);
+  assert.equal(summary.slide.itemCount, 3);
+  assert.equal(summary.assets, undefined);
+  assert.equal(summary.slide.items, undefined);
+  const part = (await call('get_state', { sessionId, offset: 1, limit: 1 })).structuredContent;
+  assert.deepEqual(part.slide.items, [initial.slide.items[1]]);
+  assert.equal(part.slide.nextOffset, 2);
   pass('stdio MCP reads the live page and object IDs');
   const operations = [{ op: 'set', slideId, itemIds: ['a', 'b', 'c'], properties: { width: 200, fontSize: 18 } },
     { op: 'align', slideId, itemIds: ['a', 'b', 'c'], alignment: 'top' },
@@ -808,7 +836,8 @@ try {
   await call('batch_edit', { sessionId, expectedRevision: edited.revision, operations: invalid }, /does not exist/);
   assert.deepEqual((await state()).slide.items, edited.slide.items);
   pass('batch applies exact geometry; stale and invalid batches leave state intact');
-  const undone = (await call('history', { sessionId, expectedRevision: edited.revision, action: 'undo' })).structuredContent;
+  const undone = (await call('history', { sessionId, expectedRevision: edited.revision, action: 'undo', detail: 'slide' })).structuredContent;
+  assert.equal(undone.assets, undefined);
   assert.deepEqual(undone.slide.items, initial.slide.items);
   const redone = (await call('history', { sessionId, expectedRevision: undone.revision, action: 'redo' })).structuredContent;
   assert.deepEqual(redone.slide.items, edited.slide.items);
@@ -830,7 +859,8 @@ try {
   }
   pass('preview and all five existing export formats produce actual files');
   await call('save', { sessionId, expectedRevision: redone.revision, destination: 'file' }, /No project file is authorized/);
-  const savedDraft = (await call('save', { sessionId, expectedRevision: redone.revision, destination: 'draft' })).structuredContent;
+  const savedDraft = (await call('save', { sessionId, expectedRevision: redone.revision, destination: 'draft', detail: 'summary' })).structuredContent;
+  assert.equal(savedDraft.state.slide.items, undefined);
   assert.equal(savedDraft.destination, 'draft'); assert.equal(savedDraft.state.save.draftCurrent, true); assert.equal(savedDraft.state.save.savedToFile, false);
   pass('draft save is explicit; unauthorized file save does not open a picker');
   await page.evaluate(async contents => {
@@ -881,6 +911,16 @@ try {
   await checkSlideCopy(second.page, secondId, source, baseline);
   await checkAgentAuthoring(second.page, secondId);
   await checkPictureHandoff(second.page, secondId);
+  const last = (await call('get_state', { sessionId: secondId, detail: 'summary' })).structuredContent;
+  const draft = { sessionId: secondId, expectedRevision: last.revision };
+  const ids = [];
+  for (let i = 0; i < 4; i++) {
+    const proposal = await call('preview_batch', { ...draft, maxSize: 256,
+      operations: [{ op: 'add_text', slideId: last.activeSlideId, properties: { text: 'Proposal ' + i } }] });
+    ids.push(proposal.structuredContent.previewId);
+  }
+  await call('apply_preview', { ...draft, previewId: ids[0] }, /expired previewId/);
+  await call('apply_preview', { sessionId, expectedRevision: (await state()).revision, previewId: ids[3] }, /expired previewId/);
   await second.page.locator('#ai-control-toggle').click();
   await sessions(1);
   assert.equal(await second.page.locator('#copy-ai-reference').isDisabled(), true);
@@ -888,9 +928,21 @@ try {
   await second.page.locator('#ai-control-toggle').click();
   const reconnected = (await sessions(2)).find(s => s.sessionId !== sessionId).sessionId;
   assert.notEqual(reconnected, secondId);
+  await call('apply_preview', { ...draft, sessionId: reconnected, previewId: ids[3] }, /expired previewId/);
   await second.page.locator('#copy-ai-reference').click();
   assert.equal(await second.page.evaluate(() => JSON.parse(window.copiedReference).sessionId), reconnected);
   pass('multiple pages are isolated; pause/reconnect invalidates old sessions');
+}
+try {
+  assert.equal((await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'integration-test', version: '1' } })).result.serverInfo.name, 'figure-editor');
+  mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+  const { page } = await newPage();
+  const sessionId = (await sessions(1))[0].sessionId;
+  if (process.argv.includes('--benchmark')) {
+    const { benchmark } = await import('./automation-performance.mjs');
+    await benchmark({ rpc, page, sessionId, openTestProject });
+    pass('synthetic MCP round trips and group drag');
+  } else await integration(page, sessionId);
   assert.deepEqual(errors, []); assert.equal(stderr, '');
   console.log(JSON.stringify({ passed: checks.length, output }));
 } catch (error) {

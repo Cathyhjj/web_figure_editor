@@ -35,6 +35,17 @@ for (const alignment of ['left', 'center', 'right', 'top', 'middle', 'bottom']) 
   });
 }
 
+test('multi-object layout reads IDs linearly and ignores ambiguity outside the selection', () => {
+  const requested = Array.from({ length: 100 }, (_, i) => `item-${i}`);
+  let reads = 0;
+  const page = slide(requested.map(id => ({ ...item(id), get id() { reads++; return id; } })));
+  page.items.push(item('other'), item('other'));
+  const selected = applyLayout(page, requested, { op: 'align', alignment: 'left' });
+  assert.equal(selected.length, requested.length);
+  assert.ok(reads <= 4 * requested.length, `Read IDs ${reads} times`);
+  assert.throws(() => applyLayout(page, [requested[0], 'other'], { op: 'align', alignment: 'left' }), /ambiguous/);
+});
+
 test('single-object alignment uses the canvas, including rotated visual edges', () => {
   const expectations = { left: ['x', 0], center: ['x', 460], right: ['x', 920], top: ['y', 0], middle: ['y', 270], bottom: ['y', 540] };
   for (const [alignment, [axis, expected]] of Object.entries(expectations)) {

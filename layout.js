@@ -43,13 +43,16 @@ export function applyLayout(slide, itemIds, operation) {
   if (!Array.isArray(itemIds) || !itemIds.length || itemIds.length > 2000 ||
       itemIds.some(id => typeof id !== 'string') || new Set(itemIds).size !== itemIds.length)
     fail('itemIds must contain unique object IDs.');
+  // Mark ambiguous IDs and only reject them if requested, in selection order.
+  const byId = new Map();
+  for (const item of slide.items) byId.set(item.id, byId.has(item.id) ? null : item);
   const selected = itemIds.map(id => {
-    const matches = slide.items.filter(item => item.id === id);
-    if (matches.length !== 1) fail(`Object ${id} is missing or ambiguous on this slide.`);
-    if (matches[0].locked) fail(`Object ${id} is locked. Unlock it before arranging.`);
-    if (matches[0].hidden) fail(`Object ${id} is hidden. Show it before arranging.`);
-    geometry(matches[0]);
-    return matches[0];
+    const item = byId.get(id);
+    if (!item) fail(`Object ${id} is missing or ambiguous on this slide.`);
+    if (item.locked) fail(`Object ${id} is locked. Unlock it before arranging.`);
+    if (item.hidden) fail(`Object ${id} is hidden. Show it before arranging.`);
+    geometry(item);
+    return item;
   });
   const items = selected.map(item => ({ ...item }));
   if (!operation || typeof operation !== 'object' || Array.isArray(operation)) fail('Choose a layout operation.');

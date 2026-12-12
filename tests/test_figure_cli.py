@@ -66,6 +66,49 @@ class AuthoringTests(unittest.TestCase):
             with self.subTest(op=op), self.assertRaises(ValueError), patch.object(client, 'request', side_effect=AssertionError('must not connect')):
                 client.call('figure_batch_edit', {**batch, 'operations': [op]})
 
+    def test_operation_schemas_have_unique_required_discriminators(self):
+        schema = next(t['inputSchema'] for t in TOOLS if t['name'] == 'figure_batch_edit')
+        branches = schema['properties']['operations']['items']['oneOf']
+        self.assertTrue(all('op' in branch['required'] for branch in branches))
+        self.assertEqual(len({branch['properties']['op']['const'] for branch in branches}), len(branches))
+
+    def test_preview_and_edit_validate_the_exact_operation_before_connecting(self):
+        client = EditorClient(1, '/tmp/unused')
+        batch = {'sessionId': 's', 'expectedRevision': '1:0'}
+        text = {'op': 'add_text', 'slideId': 's'}
+        update = {'op': 'set', 'slideId': 's', 'itemIds': ['a']}
+        valid = [
+            {**text, 'properties': {'text': '', 'fontFamily': 'x' * 200, 'name': 'x' * 1000,
+                                    'fontSize': 1, 'fontStyle': 'oblique', 'align': 'center', 'opacity': 0}},
+            {**update, 'properties': {'fontSize': 2000, 'opacity': 1}},
+            {**update, 'properties': {'fill': '#123456'}},
+            {'op': 'add_shape', 'slideId': 's', 'shapeType': 'line', 'properties': {'width': 0}},
+            {'op': 'set_slide', 'slideId': 's', 'name': 'Renamed'},
+        ]
+        invalid = [
+            ({'op': []}, '.op'), ({'op': 'unknown'}, '.op'),
+            ({'op': 'add_text', 'properties': {'text': 'a'}}, '.slideId'),
+            ({'op': 'set_slide', 'slideId': 's'}, 'name, canvas'),
+            ({**update, 'properties': {}}, '.properties'),
+            ({**text, 'properties': {}}, '.properties'),
+            ({**update, 'properties': {'opacity': 1.01}}, '.properties.opacity'),
+            ({**update, 'itemIds': ['a', 42], 'properties': {'opacity': 1}}, '.itemIds[1]'),
+        ]
+        for key, value in [('stroke', '#123456'), ('fill', '#123456'), ('opacity', -1), ('name', 'x' * 1001),
+                           ('fontSize', 0), ('fontSize', 2001), ('fontFamily', 'x' * 201),
+                           ('align', 'justify'), ('fontStyle', 'bold')]:
+            invalid.append(({**text, 'properties': {key: value}}, key))
+        for tool in ('figure_preview_batch', 'figure_batch_edit'):
+            schema = next(t['inputSchema'] for t in TOOLS if t['name'] == tool)
+            validate({**batch, 'operations': valid}, schema)
+            with patch.object(client, 'request', side_effect=AssertionError('must not connect')):
+                for op, field in invalid:
+                    with self.subTest(tool=tool, field=field):
+                        with self.assertRaises(ValueError) as error:
+                            client.call(tool, {**batch, 'operations': [valid[0], op]})
+                        self.assertIn('arguments.operations[1]', str(error.exception))
+                        self.assertIn(field, str(error.exception))
+
     def test_tools_are_discoverable_offline_and_unknown_tools_fail(self):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), patch('figure_cli.EditorClient', side_effect=AssertionError('offline')):

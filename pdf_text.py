@@ -117,8 +117,10 @@ class PdfTextOutliner:
             trusted_source, executable = folder / "pdf_text.swift", folder / "pdf_text"
             try:
                 trusted_source.write_bytes(source)
-                status, _, _ = _run(["/usr/bin/xcrun", "swiftc", "-O", "-module-cache-path", str(folder / "modules"),
-                                     str(trusted_source), "-o", str(executable)], b"", 120, 16384)
+                # Reuse Swift's per-user SDK module cache across server restarts.
+                # Source and binary stay private. Figure text is only sent at runtime.
+                status, _, _ = _run(["/usr/bin/xcrun", "swiftc", "-O", str(trusted_source), "-o", str(executable)],
+                                    b"", 120, 16384)
                 if status or not executable.is_file():
                     raise PdfTextError(503, "The PDF text helper could not compile. Install or update Apple's Command Line Tools with xcode-select --install, then restart the editor.")
             except Exception:

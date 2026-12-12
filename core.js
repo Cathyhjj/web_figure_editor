@@ -116,11 +116,15 @@ export function validateProject(input) {
   return validateProjectInternal(input);
 }
 
-/** Validate related v1 views; an identical shared assets array is checked once per call. */
-export function validateProjectBatch(inputs) {
+/** Deck views can share one canonical registry. Standalone results remain independent. */
+export function validateProjectBatch(inputs, { shareAssets = false } = {}) {
   if (!Array.isArray(inputs) || inputs.length > 100) fail('a validation batch must contain at most 100 projects.');
   const assetCache = new Map();
-  return inputs.map(input => validateProjectInternal(input, assetCache));
+  return inputs.map(input => {
+    const project = validateProjectInternal(input, assetCache);
+    if (!shareAssets) project.assets = project.assets.map(asset => ({ ...asset }));
+    return project;
+  });
 }
 
 function validateProjectInternal(input, assetCache) {
@@ -133,22 +137,22 @@ function validateProjectInternal(input, assetCache) {
     format: 'figure-editor', version: 1, id: id(p.id, 'project.id'), name: string(p.name, 'project.name', 300, 'Untitled figure'),
     canvas: { width: number(c.width, 'canvas.width', 1, 16000), height: number(c.height, 'canvas.height', 1, 16000), background: color(c.background, 'canvas.background', '#ffffff') }, assets: [], items: [],
   };
-  const assetIDs = new Set();
-  let totalBytes = 0;
   const cachedAssets = assetCache?.get(p.assets);
+  const assetsById = cachedAssets?.byId ?? new Map();
+  let totalBytes = 0;
   if (cachedAssets) {
-    project.assets = cachedAssets.map(asset => ({ ...asset }));
-    for (const asset of project.assets) assetIDs.add(asset.id);
+    project.assets = cachedAssets.assets;
   } else for (const raw of p.assets) {
     const a = object(raw, 'asset');
     const assetID = id(a.id, 'asset.id');
-    if (assetIDs.has(assetID)) fail(`duplicate asset ID ${assetID}.`);
-    assetIDs.add(assetID);
+    if (assetsById.has(assetID)) fail(`duplicate asset ID ${assetID}.`);
     const known = validatedAsset(a);
     if (known) {
       totalBytes += known.bytes;
       if (totalBytes > LIMITS.totalBytes) fail('embedded assets exceed the 160 MB project limit.');
-      project.assets.push({ ...known.asset });
+      const copy = { ...known.asset };
+      project.assets.push(copy);
+      assetsById.set(assetID, copy);
       continue;
     }
     const bytesBefore = totalBytes;
@@ -214,8 +218,9 @@ function validateProjectInternal(input, assetCache) {
     if (totalBytes > LIMITS.totalBytes) fail('embedded assets exceed the 160 MB project limit.');
     rememberValidatedAsset(asset, totalBytes - bytesBefore, a);
     project.assets.push(asset);
+    assetsById.set(assetID, asset);
   }
-  if (assetCache && !cachedAssets) assetCache.set(p.assets, project.assets);
+  if (assetCache && !cachedAssets) assetCache.set(p.assets, { assets: project.assets, byId: assetsById });
   const itemIDs = new Set();
   let shapeCommands = 0;
   for (const raw of p.items) {
@@ -233,8 +238,8 @@ function validateProjectInternal(input, assetCache) {
     };
     if (isMediaItem(canonical)) {
       canonical.assetId = id(item.assetId, 'item.assetId');
-      if (!assetIDs.has(canonical.assetId)) fail(`image ${itemID} refers to a missing asset.`);
-      const asset = project.assets.find(a => a.id === canonical.assetId);
+      const asset = assetsById.get(canonical.assetId);
+      if (!asset) fail(`image ${itemID} refers to a missing asset.`);
       if ((type === 'video') !== (asset.mime === 'video/mp4')) fail(`item ${itemID} has an incompatible asset type.`);
       if ((type === 'html') !== (asset.mime === HTML_MIME)) fail(`item ${itemID} has an incompatible asset type.`);
       if (['video', 'html'].includes(type) && (item.crop !== undefined || item.shadow !== undefined || item.softEdge !== undefined)) fail('video and HTML crop, shadow and soft edges are not supported.');

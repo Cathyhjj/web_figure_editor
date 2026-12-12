@@ -406,7 +406,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def json_response(self, status, value):
-        data = json.dumps(value).encode()
+        data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -444,18 +444,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         try:
             self.trusted_request()
-            path = urlsplit(self.path).path
+            url = urlsplit(self.path)
+            path = url.path
             if path == "/api/local":
-                self.json_response(200, {"app": "figure-editor-local", "version": 1,
-                                         "locate": sys.platform == "darwin", "saveClipboardImage": True,
-                                         "pdfTextOutlines": self.server.pdf_text.available,
-                                         "pptxImport": True,
-                                         "htmlFigureImport": all(renderer_tools()),
-                                         "powerPointPDF": power_point_pdf_available(),
-                                         "pptxPaste": True, "pptxClipboard": clipboard_available(),
-                                         "pptxClipboardReady": clipboard_ready(),
-                                         "automation": True,
-                                         "token": self.server.token})
+                info = {"app": "figure-editor-local", "version": 1, "automation": True, "token": self.server.token}
+                if url.query != "automation=1":
+                    info.update({"locate": sys.platform == "darwin", "saveClipboardImage": True,
+                                 "pdfTextOutlines": self.server.pdf_text.available,
+                                 "pptxImport": True,
+                                 "htmlFigureImport": all(renderer_tools()),
+                                 "powerPointPDF": power_point_pdf_available(),
+                                 "pptxPaste": True, "pptxClipboard": clipboard_available(),
+                                 "pptxClipboardReady": clipboard_ready()})
+                self.json_response(200, info)
             elif path.startswith("/api/"):
                 self.json_response(404, {"error": "Unknown local API."})
             elif not self.static_allowed():

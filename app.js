@@ -52,7 +52,7 @@ import { selectionToPNG } from './clipboard-image.js';
 
 import { formatTitle, formatSection, formatInspectorMarkup, bindFormatInspector } from './format-inspector.js';
 import { createObjectContextMenu } from './object-context-menu.js';
-import { connectAutomation, describeProject, checkSources, inspectSVG, prepareBatch, renderAutomation } from './automation.js';
+import { connectAutomation, describeProject, validateStateDetail, checkSources, inspectSVG, prepareBatch, renderAutomation } from './automation.js';
 import { checkExport } from './export-check.js';
 import { createDraftWriter, sameDraftFile } from './draft-persistence.js';
 
@@ -65,6 +65,9 @@ const slideSelectionSnapshots = new WeakMap();
 let gesture = null, dirty = false, relinkTarget = null, draftTimer, draftDb, pendingText = null, lastPointerItem = null, lastTap = null;
 let projectFileHandle = null, projectFileName = '', projectFileRevision = null, projectFilePersistent = true;
 const assetOperations = new Map();
+// Keep only the operations, never a second deck or rendered image. Applying runs
+// the same validation, SVG decoding, revision checks and Undo path as batch_edit.
+const automationPreviews = new Map();
 // Keep file actions unavailable until the initial draft has finished restoring.
 let projectEpoch = 0, editRevision = 0, fileOperation = true;
 const AUTOSAVE_DELAY = 1500;
@@ -97,7 +100,19 @@ const slide = () => currentSlide(project);
 const escapeHTML = s => String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const chosen = () => slide().items.filter(i=>selected.has(i.id));
 const byId = id => slide().items.find(i=>i.id===id);
-const assetById = id => project.assets.find(a=>a.id===id);
+const assetById = id => id===undefined?undefined:project.assets.find(a=>a.id===id);
+function pruneSelection(visibleOnly=false){
+ if(!selected.size)return;
+ const items=slide().items;
+ if(selected.size===1){
+  const item=byId(selected.values().next().value);
+  if(!item||(visibleOnly&&item.hidden))selected.clear();
+  return;
+ }
+ const keep=new Set();
+ for(const item of items)if(!visibleOnly||!item.hidden)keep.add(item.id);
+ for(const id of selected)if(!keep.has(id))selected.delete(id);
+}
 const fontTools = initFontTools({ getItems: chosen, change: action=>change(action,project.activeSlideId), getUnit: () => measurementUnit });
 const guideEditor = initGuideEditor({
  context: () => ({ project, slide: slide(), revision: editRevision }), getUnit: () => measurementUnit, getZoom: () => zoom,
@@ -109,7 +124,7 @@ function resetSlideSelection(){selectedSlideIds=new Set([project.activeSlideId])
 function restoreSlideSelection(saved){const state=slideSelectionSnapshots.get(saved);if(state){selectedSlideIds=new Set(state.ids);slideSelectionAnchor=state.anchor;}else resetSlideSelection();}
 function record(before,previewSlideId,{alreadyChanged=false}={}){undoStack.push(before); if(undoStack.length>50)undoStack.shift();redoStack=[];if(!alreadyChanged)changed(previewSlideId);}
 function change(action,previewSlideId){settleObjectGesture();flushText();const before=snapshot();try{action();validateDeck(project);record(before,previewSlideId);render();return true;}catch(error){project=before;restoreSlideSelection(before);render();status(error.message,true);return false;}}
-function changed(previewSlideId){if(previewSlideId!==false)slidePreviewTracker.invalidate(previewSlideId);dirty=true;editRevision++;clearTimeout(draftTimer);draftTimer=setTimeout(saveDraft,650);scheduleAutosave();renderAutosave();}
+function changed(previewSlideId){if(previewSlideId!==false)slidePreviewTracker.invalidate(previewSlideId);dirty=true;editRevision++;automationPreviews.clear();clearTimeout(draftTimer);draftTimer=setTimeout(saveDraft,650);scheduleAutosave();renderAutosave();}
 function base(type, x=80,y=80,width=160,height=80){return {id:uid(),type,name:type==='text'?'Text':type==='rect'?'Rectangle':type==='line'?'Line':'Image',x,y,width,height,rotation:0,opacity:1,locked:false,hidden:false};}
 const cropEditor=createCropEditor((id,crop)=>{
  const item=byId(id);if(!item||item.locked)return false;
@@ -334,7 +349,7 @@ $('slide-list').addEventListener('keydown',event=>{
 function selectSlide(id,{ids=new Set([id]),anchor=id}={}){
  if(!project.slides.some(page=>page.id===id))return;
  settleObjectGesture();
- flushText();project.activeSlideId=id;selectedSlideIds=ids;slideSelectionAnchor=anchor;editRevision++;selected.clear();lastTap=null;lastPointerItem=null;
+ flushText();project.activeSlideId=id;selectedSlideIds=ids;slideSelectionAnchor=anchor;editRevision++;automationPreviews.clear();selected.clear();lastTap=null;lastPointerItem=null;
  if(inSlideSorter()){
   syncHTMLChart();renderSlideSelection();fitAfterSorter=true;status(`Selected ${slide().name}.`);
  }else{render();fit();status(`Editing ${slide().name}. Assets are shared across slides.`);}
@@ -775,7 +790,7 @@ function render(){
  objectMenu.close();
  shapeDrawing?.cancel();
  if(gesture?.mode==='select'&&!marqueeCurrent())finishMarquee(true,false);
- selected=new Set([...selected].filter(id=>byId(id)));renderStage();renderSlides();renderAssets();renderLayers();renderInspector();renderToolbar();
+ pruneSelection();renderStage();renderSlides();renderAssets();renderLayers();renderInspector();renderToolbar();
  $('project-name').value=project.name;renderCanvasMeasurements();$('canvas-background').value=slide().canvas.background;
 }
 function renderCanvasMeasurements(){
@@ -1123,22 +1138,31 @@ $('workspace').onpointermove=e=>{
  const p=point(e),dx=p.x-gesture.start.x,dy=p.y-gesture.start.y;if(Math.abs(dx)+Math.abs(dy)<.2)return;
  gesture.before??=snapshot();gesture.moved=true;
  if(gesture.mode==='arrow-point'){const i=byId(gesture.id);Object.assign(i,structuredClone(gesture.original));moveArrowPoint(i,gesture.index,p);}
- else if(gesture.mode==='move'){const delta=guideEditor.snap(selectionBounds(gesture.items),dx,dy,e.altKey);for(const orig of gesture.items){const i=byId(orig.id);i.x=orig.x+delta.dx;i.y=orig.y+delta.dy;}}
- else{const orig=gesture.items.find(i=>i.id===gesture.id);
- Object.assign(byId(orig.id),resizeItem(orig,gesture.handle,dx,dy,{free:e.shiftKey}));
+ else if(gesture.mode==='move'){
+  const delta=guideEditor.snap(selectionBounds(gesture.items),dx,dy,e.altKey);
+  for(const orig of gesture.items){
+   const item=gesture.targets.get(orig.id);
+   item.x=orig.x+delta.dx;item.y=orig.y+delta.dy;
+   gesture.applied.set(orig.id,{x:item.x,y:item.y});
+  }
  }
- if(isObjectGesture())for(const original of gesture.items){
-  if(gesture.mode==='resize'&&original.id!==gesture.id)continue;
-  const item=byId(original.id),keys=gesture.mode==='move'?['x','y']:['x','y','width','height'];
-  gesture.applied.set(original.id,Object.fromEntries(keys.map(key=>[key,item[key]])));
+ else{const orig=gesture.items.find(i=>i.id===gesture.id);
+  const item=gesture.targets.get(orig.id);
+  Object.assign(item,resizeItem(orig,gesture.handle,dx,dy,{free:e.shiftKey}));
+  gesture.applied.set(orig.id,{x:item.x,y:item.y,width:item.width,height:item.height});
  }
  if(gesture.mode==='move'){
-  // Movement only changes the outer transform. Preserve filters, decoded images,
-  // text and the live chart DOM throughout the gesture.
-  for(const original of gesture.items){
-   const item=byId(original.id),transform=`translate(${item.x} ${item.y}) rotate(${item.rotation} ${item.width/2} ${item.height/2})`;
-   $('stage').querySelector(`[data-item="${CSS.escape(item.id)}"]`)?.setAttribute('transform',transform);
-   $('stage').querySelector(`[data-hit-item="${CSS.escape(item.id)}"]`)?.setAttribute('transform',transform);
+  // Resolve groups and separate chart hit areas once per drag, or again after
+  // a stage redraw. Moving a group never replaces the decoded image or text.
+  if(gesture.stage!==stageRenderState){
+   gesture.stage=stageRenderState;gesture.nodes=[];
+   for(const node of $('stage').children){
+    const item=gesture.targets.get(node.dataset.item??node.dataset.hitItem);
+    if(item)gesture.nodes.push([node,item]);
+   }
+  }
+  for(const [node,item] of gesture.nodes){
+   node.setAttribute('transform',`translate(${item.x} ${item.y}) rotate(${item.rotation} ${item.width/2} ${item.height/2})`);
   }
  }else renderStage();
 };
@@ -1347,7 +1371,7 @@ function replaceProject(p,{handle=null,name='',revision=null}={}){
  const next=validateDeck(p);
  settleObjectGesture();
  clearTimeout(autosaveTimer);clearTimeout(draftTimer);
- project=next;projectEpoch++;editRevision=0;projectFileHandle=handle;projectFileName=name;projectFileRevision=revision;projectFilePersistent=true;assetOperations.clear();relinkTarget=null;
+ project=next;projectEpoch++;editRevision=0;automationPreviews.clear();projectFileHandle=handle;projectFileName=name;projectFileRevision=revision;projectFilePersistent=true;assetOperations.clear();relinkTarget=null;
  autosaveError=null;draftError=null;draftRevision=-1;lastFileSave=null;
  resetSlideSelection();
  selected.clear();undoStack=[];redoStack=[];pendingText=null;dirty=false;collapsedAssetFolders.clear();$('asset-list').replaceChildren();libraryImportNotice={hidden:true,text:'',error:false};renderLibraryImportNotice();render();fit();saveDraft();
@@ -1774,8 +1798,8 @@ const pageDiagnostics=(()=>{
   embeddedMB:megabytes(project.assets.reduce((sum,asset)=>sum+asset.dataUrl.length+(asset.posterDataUrl?.length||0)+(asset.originalDataUrl?.length||0),0)*0.75),
   ...(performance.memory?{jsHeapMB:megabytes(performance.memory.usedJSHeapSize),jsHeapLimitMB:megabytes(performance.memory.jsHeapSizeLimit)}:{})});
 })();
-function automationState(slideId){
- return {...describeProject(project,slideId),revision:automationRevision(),selectedItemIds:[...selected],selectedSlideIds:[...selectedSlideIds],
+function automationState(options){
+ return {...describeProject(project,options?.slideId,options),revision:automationRevision(),selectedItemIds:[...selected],selectedSlideIds:[...selectedSlideIds],
   busy:automationBusy(),history:{undo:undoStack.length,redo:redoStack.length},diagnostics:pageDiagnostics(),
   save:{dirty,autoSave:autosaveEnabled,fileName:projectFileName||null,hasFile:Boolean(projectFileHandle),
    savedToFile:Boolean(projectFileHandle)&&!dirty,draftCurrent:draftRevision===editRevision&&!draftError,draftError,
@@ -1783,18 +1807,22 @@ function automationState(slideId){
 }
 async function executeAutomation(method,params,ensureActive){
  const allowed={
-  get_state:['slideId'], batch_edit:['expectedRevision','operations'], duplicate_slide:['expectedRevision','slideId','name'],
+  get_state:['slideId','detail','itemIds','offset','limit'], batch_edit:['expectedRevision','operations','detail'],
+  apply_preview:['expectedRevision','previewId','detail'], duplicate_slide:['expectedRevision','slideId','name','detail'],
   import_assets:['expectedRevision','rootId','files'], check_sources:['assetIds'],
   inspect_svg:['slideId','itemId','offset','limit'],
   preview:['slideId','maxSize'], preview_batch:['expectedRevision','operations','slideId','maxSize'],
   check_export:['slideId','format','finalWidthMm','minRasterDpi'], export:['slideId','format','dpi'],
-  history:['expectedRevision','action'], save:['expectedRevision','destination'],
+  history:['expectedRevision','action','detail'], save:['expectedRevision','destination','detail'],
  }[method];
  if(!allowed||!params||typeof params!=='object'||Array.isArray(params)||Object.keys(params).some(key=>!allowed.includes(key)))throw new Error('Invalid editor command arguments.');
- if(method==='get_state')return automationState(params.slideId);
+ if(method==='get_state')return automationState(params);
+ // Reject bad response options before an edit can be delivered to change().
+ validateStateDetail(params.detail);
+ const state=()=>automationState({detail:params.detail});
  const busy=automationBusy();if(busy)throw new Error(`Editor busy: ${busy}`);
  const revision=automationRevision();
- if(['import_assets','batch_edit','duplicate_slide','preview_batch','history','save'].includes(method)&&params.expectedRevision!==revision)throw new Error('The project revision changed. Read state and rebuild the operation before retrying.');
+ if(allowed.includes('expectedRevision')&&params.expectedRevision!==revision)throw new Error('The project revision changed. Read state and rebuild the operation before retrying.');
  if(method==='check_sources')return {revision,sources:await checkSources(project,params.assetIds,ensureActive)};
  if(method==='inspect_svg')return {revision,...inspectSVG(project,params)};
  if(method==='import_assets'){
@@ -1820,12 +1848,18 @@ async function executeAutomation(method,params,ensureActive){
   if(!change(()=>{
    project.slides=candidate.slides;project.activeSlideId=copy.id;
    resetSlideSelection();selected.clear();lastTap=null;lastPointerItem=null;lastPaste=null;
-  }))throw new Error('The duplicate failed validation and was rolled back.');
+  },false))throw new Error('The duplicate failed validation and was rolled back.');
   fit();status(`Copied ${source.name} to ${copy.name}. Undo removes the copy.`);
-  return {...automationState(),sourceSlideId:source.id,newSlideId:copy.id,itemIdMap};
+  return {...state(),sourceSlideId:source.id,newSlideId:copy.id,itemIdMap};
  }
- if(method==='batch_edit'||method==='preview_batch'){
-  const prepared=prepareBatch(project,params.operations);
+ if(method==='batch_edit'||method==='preview_batch'||method==='apply_preview'){
+  let operations=params.operations;
+  if(method==='apply_preview'){
+   const preview=automationPreviews.get(params.previewId);
+   if(!preview||preview.revision!==revision)throw new Error('Unknown or expired previewId. Read state and preview the operations again.');
+   operations=preview.operations;
+  }
+  const prepared=prepareBatch(project,operations);
   // SVG edits are validated as documents and decoded before either preview or commit.
   if(prepared.createdAssetIds.length){
    for(const id of prepared.createdAssetIds){const image=new Image();image.src=prepared.project.assets.find(asset=>asset.id===id).dataUrl;await image.decode();}
@@ -1835,21 +1869,34 @@ async function executeAutomation(method,params,ensureActive){
   }
   if(method==='preview_batch'){
    const result=await renderAutomation(prepared.project,{slideId:params.slideId,maxSize:params.maxSize},true);
-   return {...result,proposed:true,baseRevision:revision,currentRevision:automationRevision(),
+   ensureActive();
+   const currentRevision=automationRevision();
+   let previewId;
+   if(currentRevision===revision){
+    previewId=uid();
+    automationPreviews.set(previewId,{revision,operations});
+    if(automationPreviews.size>3)automationPreviews.delete(automationPreviews.keys().next().value);
+   }
+   return {...result,proposed:true,previewId,baseRevision:revision,currentRevision,
     affectedSlideIds:prepared.changedSlideIds,createdSlideIds:prepared.createdSlideIds,warnings:prepared.warnings};
   }
   const activeChanged=project.activeSlideId!==prepared.project.activeSlideId;
   const oldCanvas=slide().canvas,newCanvas=prepared.project.slides.find(page=>page.id===prepared.project.activeSlideId).canvas;
+  ensureActive();
+  // Unchanged slides keep their identity and cached thumbnails. The tracker
+  // notices every replaced page and any changes to shared visual assets.
+  const existing=new Map(project.slides.map(page=>[page.id,page]));
+  const touched=new Set(prepared.changedSlideIds);
   if(!change(()=>{
-   project.slides=prepared.project.slides;
+   project.slides=prepared.project.slides.map(page=>touched.has(page.id)?page:existing.get(page.id));
    project.activeSlideId=prepared.project.activeSlideId;
    if(prepared.createdAssetIds.length)project.assets=prepared.project.assets;
    if(activeChanged){resetSlideSelection();selected.clear();lastTap=null;lastPointerItem=null;lastPaste=null;}
-   selected=new Set([...selected].filter(id=>slide().items.some(item=>item.id===id&&!item.hidden)));
-  }))throw new Error('The edit failed validation and was rolled back.');
+   pruneSelection(true);
+  },false))throw new Error('The edit failed validation and was rolled back.');
   if(activeChanged||oldCanvas.width!==newCanvas.width||oldCanvas.height!==newCanvas.height)fit();
   status(`AI updated ${prepared.changedSlideIds.length} slide(s) and ${prepared.changedItemIds.length} objects. Undo restores the whole batch.`);
-  return {...automationState(),changedItemIds:prepared.changedItemIds,createdItemIds:prepared.createdItemIds,
+  return {...state(),changedItemIds:prepared.changedItemIds,createdItemIds:prepared.createdItemIds,
    createdSlideIds:prepared.createdSlideIds,changedSlideIds:prepared.changedSlideIds,
    deletedItemIds:prepared.deletedItemIds,duplicatedItems:prepared.duplicatedItems,
    createdAssetIds:prepared.createdAssetIds,assetReplacements:prepared.assetReplacements,warnings:prepared.warnings};
@@ -1858,23 +1905,26 @@ async function executeAutomation(method,params,ensureActive){
   if(!['undo','redo'].includes(params.action))throw new Error('action must be undo or redo.');
   if(!(params.action==='undo'?undoStack:redoStack).length)throw new Error(`Nothing to ${params.action}.`);
   if(params.action==='undo')undoEdit();else redoEdit();
-  return automationState();
+  return state();
  }
  if(method==='save'){
   if(params.destination==='draft'){
    const savedRevision=automationRevision();await saveDraft();
    if(draftError)throw new Error(`Browser draft was not saved: ${draftError}`);
-   return {saved:true,destination:'draft',savedRevision,state:automationState()};
+   return {saved:true,destination:'draft',savedRevision,state:state()};
   }
   if(params.destination!=='file')throw new Error('destination must be file or draft.');
   const result=await saveProject(false,{agent:true});
-  return {...result,state:automationState()};
+  return {...result,state:state()};
  }
- const renderedRevision=automationRevision(),source=clone(project);
+ const renderedRevision=automationRevision(),target=params.slideId??project.activeSlideId;
+ const source=['html','pptx'].includes(params.format)?clone(project)
+  :clone({...project,activeSlideId:target,slides:project.slides.filter(page=>page.id===target)});
  const result=await renderAutomation(source,params,method==='preview');
  return {...result,renderedRevision,currentRevision:automationRevision()};
 }
 function enableAIReference(sessionId){
+ automationPreviews.clear();
  const button=$('copy-ai-reference');
  button.disabled=!sessionId;
  if(!sessionId){button.onclick=null;return;}

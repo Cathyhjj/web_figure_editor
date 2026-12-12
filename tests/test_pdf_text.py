@@ -136,8 +136,7 @@ class NativeOutlineTests(unittest.TestCase):
             path.write_text("import Foundation\nimport CoreGraphics\n" + formatter +
                             '\nfor value in [0.000001, -0.000001, 0.0000001, -0.0000001, 12.3456789, 12000000.0] { print(number(CGFloat(value))) }\n')
             executable = Path(directory) / "numbers"
-            status, _, _ = _run(["/usr/bin/xcrun", "swiftc", "-module-cache-path", str(self.outliner._executable().parent / "modules"),
-                                 str(path), "-o", str(executable)], b"", 120, 16384)
+            status, _, _ = _run(["/usr/bin/xcrun", "swiftc", str(path), "-o", str(executable)], b"", 120, 16384)
             self.assertEqual(status, 0)
             status, output, _ = _run([str(executable)], b"", 10, 16384)
             self.assertEqual(status, 0)

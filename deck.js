@@ -59,7 +59,7 @@ export function validateDeck(input) {
   const activeSlideId = safeId(p.activeSlideId, 'activeSlideId');
   if (!slideIDs.has(activeSlideId)) fail('activeSlideId refers to a missing slide.');
   // Asset bytes are validated once; every slide still receives full geometry and reference checks.
-  const validated = validateProjectBatch(views);
+  const validated = validateProjectBatch(views, { shareAssets: true });
   const itemIDs = new Set();
   for (const slide of validated) for (const item of slide.items) {
     if (itemIDs.has(item.id)) fail(`duplicate object ID ${item.id} across slides.`);
@@ -72,9 +72,15 @@ export function validateDeck(input) {
   };
 }
 
+export function cloneSlide(slide) {
+  return { ...slide, canvas: { ...slide.canvas }, ...(slide.guides !== undefined ? { guides: cloneGuides(slide.guides) } : {}),
+    items: slide.items.map(item => ({ ...item, ...cloneShape(item), ...(item.crop ? { crop: { ...item.crop } } : {}),
+      ...(item.shadow ? { shadow: { ...item.shadow } } : {}) })) };
+}
+
 /** Cheap independent undo snapshot of an already validated deck; binary data are immutable strings. */
 export function cloneDeck(deck) {
-  return { ...deck, assets: deck.assets.map(asset => ({ ...asset })), slides: deck.slides.map(slide => ({ ...slide, canvas: { ...slide.canvas }, ...(slide.guides !== undefined ? { guides: cloneGuides(slide.guides) } : {}), items: slide.items.map(item => ({ ...item, ...cloneShape(item), ...(item.crop ? { crop: { ...item.crop } } : {}), ...(item.shadow ? { shadow: { ...item.shadow } } : {}) })) })) };
+  return { ...deck, assets: deck.assets.map(asset => ({ ...asset })), slides: deck.slides.map(cloneSlide) };
 }
 
 export function currentSlide(deck) {

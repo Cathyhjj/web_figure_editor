@@ -33,6 +33,15 @@ test('object operations preserve stacking, isolate copies, and require explicit 
   assert.deepEqual(deck.slides[0].items.slice(1), before.slides[0].items.slice(1));
 });
 
+test('multi-target lookup preserves request order and drops deleted objects between operations', () => {
+  const deck = fixture(), before = structuredClone(deck);
+  const hide = op(deck, { op: 'set_hidden', itemIds: ['c', 'a'], hidden: true });
+  assert.deepEqual(prepareBatch(deck, [hide]).changedItemIds, ['c', 'a']);
+  assert.throws(() => prepareBatch(deck, [hide, op(deck, { op: 'delete', itemIds: ['b', 'c'] }), hide]),
+    /Object c does not exist/);
+  assert.deepEqual(deck, before);
+});
+
 test('layer moves keep relative order for adjacent and nonadjacent selections', () => {
   const deck = fixture();
   deck.slides[0].items.push({ ...deck.slides[0].items[0], id: 'd' });
@@ -109,6 +118,35 @@ function swapFixture() {
   addSlide(deck).items.push({ ...panel, id: 'other' });
   return validateDeck(deck);
 }
+
+test('compact state reads only requested objects in layer order and skips asset usage', () => {
+  const deck = swapFixture(), [page, active] = deck.slides;
+  page.items[0].locked = true;
+  const full = describeProject(deck, page.id);
+  assert.deepEqual(describeProject(deck, page.id, { detail: 'full' }), full);
+  assert.equal(full.assets[0].usedBy.length, 2);
+  const subset = describeProject(deck, page.id, { itemIds: ['label', 'panel'] });
+  assert.deepEqual(subset.slide.items, full.slide.items);
+  assert.equal(subset.activeSlideId, active.id);
+  assert.equal(subset.assetCount, 2);
+  assert.equal('assets' in subset, false);
+  const first = describeProject(deck, page.id, { limit: 1 });
+  assert.deepEqual(first.slide.items, [full.slide.items[0]]);
+  assert.equal(first.slide.nextOffset, 1);
+  const last = describeProject(deck, page.id, { offset: first.slide.nextOffset, detail: 'full' });
+  assert.equal(last.slide.nextOffset, null);
+  assert.deepEqual(last.assets, full.assets);
+  assert.deepEqual(last.slide.items, [full.slide.items[1]]);
+  // A compact read should never walk unrelated pages to build a usage index.
+  Object.defineProperty(active.items[0], 'type', { get() { throw new Error('unrelated item'); } });
+  const summary = describeProject(deck, page.id, { detail: 'summary' });
+  assert.equal(summary.slide.itemCount, 2);
+  assert.equal('items' in summary.slide || 'assets' in summary, false);
+  assert.deepEqual(describeProject(deck, page.id, { detail: 'slide' }).slide.items, full.slide.items);
+  for (const options of [{ itemIds: ['other'] }, { itemIds: ['label', 'label'] }, { itemIds: [] },
+    { itemIds: ['panel'], offset: 0 }, { detail: 'summary', limit: 1 }, { offset: -1 }, { limit: 0 }, { detail: null }])
+    assert.throws(() => describeProject(deck, page.id, options));
+});
 
 test('agent crops use the native rotated-image geometry and restore the full source', () => {
   const deck = swapFixture(), [slide, other] = deck.slides, original = slide.items[0];

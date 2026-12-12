@@ -231,6 +231,7 @@
 # Live editor MCP integration checks.
 !/tests/test_automation.py
 !/tests/automation-browser.mjs
+!/tests/automation-performance.mjs
 
 # Synthetic native PowerPoint radial references and rendering regression checks.
 !/shape-geometry.js
